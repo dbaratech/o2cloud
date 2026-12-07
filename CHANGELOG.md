@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
 ### Added
 
 - Prioritized project status and backlog tracker ([`docs/roadmap.md`](docs/roadmap.md)).
@@ -55,12 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listings on demand so filename lookups work against real sparse SAPI responses.
 - `mv`, `cp`, and `rm` now honour `--skip`/`--rename` conflict policies, avoid false self-conflicts
   when moving a file to another folder with the same name, support folder rename (`mv`) and folder
-  deletion (`rm`), reject unsupported in-place file renames clearly, and iterate `--rename` suffixes
-  safely (including dotfiles and multi-dot names).
+  deletion (`rm`), reject unsupported cross-parent folder moves clearly, and iterate `--rename`
+  suffixes safely (including dotfiles and multi-dot names).
 - `tree` now tracks visited folder ids to prevent infinite recursion if the backend ignores
   `parent_id`.
-- `TrashApi.empty()` now dispatches permanent deletion using each item's `mediatype` instead of
-  hardcoding `/media/file`.
 - Fixed repository URLs (`dbaratech/o2cloud`), root CLI `--help`, `CONTRIBUTING.md` release steps,
   stale docstrings, and Playwright isolation in `tests/test_cli.py`.
 
@@ -108,7 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pre-release security review. Fixed a token leak into the error envelope and a path-traversal risk in
   download filename handling.
 
-[Unreleased]: https://github.com/dbaratech/o2cloud/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/dbaratech/o2cloud/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/dbaratech/o2cloud/releases/tag/v0.5.0
 [0.4.0]: https://github.com/dbaratech/o2cloud/releases/tag/v0.4.0
 [0.3.0]: https://github.com/dbaratech/o2cloud/releases/tag/v0.3.0
 [0.2.0]: https://github.com/dbaratech/o2cloud/releases/tag/v0.2.0
