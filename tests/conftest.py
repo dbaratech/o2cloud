@@ -11,6 +11,7 @@ from keyring.errors import PasswordDeleteError
 # Every O2CLOUD_* env var that could leak host configuration into a test.
 _LEAKY_ENV = (
     "O2CLOUD_BASE_URL",
+    "O2CLOUD_UPLOAD_BASE_URL",
     "O2CLOUD_USER_AGENT",
     "O2CLOUD_DEVICE_ID",
     "O2CLOUD_REQUEST_RATE_PER_SEC",
@@ -24,8 +25,11 @@ _LEAKY_ENV = (
 
 
 @pytest.fixture(autouse=True)
-def isolated_dirs(tmp_path, monkeypatch) -> Iterator[None]:
-    """Point config/state at a tmp dir and scrub leaky env for every test."""
+def isolated_dirs(request: pytest.FixtureRequest, tmp_path, monkeypatch) -> Iterator[None]:
+    """Point config/state at a tmp dir and scrub leaky env for every non-live test."""
+    if request.node.get_closest_marker("live") is not None:
+        yield
+        return
     monkeypatch.setenv("O2CLOUD_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("O2CLOUD_STATE_DIR", str(tmp_path / "state"))
     for name in _LEAKY_ENV:
@@ -34,9 +38,14 @@ def isolated_dirs(tmp_path, monkeypatch) -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def mock_keyring(monkeypatch) -> Iterator[dict[tuple[str, str], str]]:
+def mock_keyring(
+    request: pytest.FixtureRequest, monkeypatch
+) -> Iterator[dict[tuple[str, str], str]]:
     """Replace keyring's storage with an in-memory dict (no OS keychain touched)."""
     store: dict[tuple[str, str], str] = {}
+    if request.node.get_closest_marker("live") is not None:
+        yield store
+        return
 
     def _get(service: str, key: str) -> str | None:
         return store.get((service, key))
@@ -53,3 +62,15 @@ def mock_keyring(monkeypatch) -> Iterator[dict[tuple[str, str], str]]:
     monkeypatch.setattr(keyring, "set_password", _set)
     monkeypatch.setattr(keyring, "delete_password", _delete)
     yield store
+
+
+@pytest.fixture(autouse=True)
+def fast_rate_limiter(request: pytest.FixtureRequest, monkeypatch) -> Iterator[None]:
+    """Avoid real wall-clock sleeps from SapiClient's rate limiter in unit tests."""
+    if request.node.get_closest_marker("live") is not None:
+        yield
+        return
+    from o2cloud.api import client as client_mod
+
+    monkeypatch.setattr(client_mod, "_default_sleep", lambda _seconds: None)
+    yield

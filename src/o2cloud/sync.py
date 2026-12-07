@@ -41,8 +41,11 @@ from pathlib import Path
 from .api.models import MediaItem, SyncAction, SyncPlan
 from .config import DEFAULT_PROFILE, state_dir
 from .errors import O2CloudError
-from .paths import remote_join
+from .logging import get_logger
+from .paths import normalize_remote, remote_join
 from .service import O2CloudService
+
+_log = get_logger()
 
 
 class SyncDirection(enum.Enum):
@@ -254,21 +257,62 @@ def _resolved_conflict(
 
 
 # --- exclusive lock ---------------------------------------------------------
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if *pid* appears to be a live process on this host."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 class SyncLock:
-    """Exclusive lock on a sync pair via ``O_CREAT|O_EXCL`` lockfile."""
+    """Exclusive lock on a sync pair via ``O_CREAT|O_EXCL`` lockfile.
+
+    Automatically cleans up a stale lockfile if its recorded PID is no longer
+    running on this machine.
+    """
 
     def __init__(self, manifest: Path) -> None:
         self.lockfile = manifest.with_suffix(manifest.suffix + ".lock")
 
+    def _try_acquire(self) -> int:
+        return os.open(self.lockfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+
+    def _is_stale(self) -> bool:
+        try:
+            raw = self.lockfile.read_text(encoding="utf-8").strip()
+            pid = int(raw)
+        except (OSError, ValueError):
+            return False
+        return not _pid_is_alive(pid)
+
     def __enter__(self) -> SyncLock:
         self.lockfile.parent.mkdir(parents=True, exist_ok=True)
         try:
-            fd = os.open(self.lockfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = self._try_acquire()
         except FileExistsError as exc:
-            raise O2CloudError(
-                "sync already running for this local/remote pair",
-                detail={"lockfile": str(self.lockfile)},
-            ) from exc
+            if self._is_stale():
+                with contextlib.suppress(FileNotFoundError):
+                    self.lockfile.unlink()
+                try:
+                    fd = self._try_acquire()
+                except FileExistsError as retry_exc:
+                    raise O2CloudError(
+                        "sync already running for this local/remote pair",
+                        detail={"lockfile": str(self.lockfile)},
+                    ) from retry_exc
+            else:
+                raise O2CloudError(
+                    "sync already running for this local/remote pair",
+                    detail={"lockfile": str(self.lockfile)},
+                ) from exc
         os.write(fd, str(os.getpid()).encode())
         os.close(fd)
         return self
@@ -435,30 +479,71 @@ class SyncEngine:
         from .service import ConflictPolicy
 
         path = action.path
+        _log.info("sync %s %s (%s)", action.op, path, action.reason or "")
         remote_item = remote_items.get(path)
         remote_id = remote_item.id if remote_item is not None else None
         try:
             if action.op == "upload":
-                self.service.upload(
-                    [local_root / path],
-                    remote_join(remote_root, _dirname(path)),
+                local_file = local_root / path
+                sub = _dirname(path)
+                target_remote_dir = (
+                    remote_join(remote_root, sub) if sub else normalize_remote(remote_root)
+                )
+                self.service.ensure_folder(target_remote_dir)
+                batch = self.service.upload(
+                    [local_file],
+                    target_remote_dir,
                     policy=ConflictPolicy.FORCE,
+                )
+                outcome = batch[0] if batch else None
+                if outcome is None or outcome.status != "ok":
+                    reason = (
+                        outcome.message if outcome and outcome.message else "upload did not succeed"
+                    )
+                    return SyncAction(op="failed", path=path, reason=reason)
+                detail = outcome.detail or {}
+                uploaded_id = str(detail["id"]) if detail.get("id") else remote_id
+                uploaded_etag = detail.get("etag")
+                new_local_sig = local_signature(local_file)
+                new_remote_sig = (
+                    f"etag:{uploaded_etag}"
+                    if uploaded_etag
+                    else f"size:{local_file.stat().st_size}"
                 )
                 writer.commit(
                     path,
-                    local_sig=local_sigs.get(path),
-                    remote_sig=remote_sigs.get(path) or local_sigs.get(path),
-                    remote_id=remote_id,
+                    local_sig=new_local_sig,
+                    remote_sig=new_remote_sig,
+                    remote_id=uploaded_id,
                 )
             elif action.op == "download":
-                self.service.download(
-                    [remote_join(remote_root, path)],
-                    (local_root / path).parent,
+                resolved_root = local_root.resolve()
+                target_file = (resolved_root / path).resolve()
+                if not target_file.is_relative_to(resolved_root):
+                    return SyncAction(
+                        op="failed",
+                        path=path,
+                        reason="refusing to write outside sync local root",
+                    )
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                remote_target = remote_id or remote_join(remote_root, path)
+                batch = self.service.download(
+                    [remote_target],
+                    target_file,
                     policy=ConflictPolicy.FORCE,
                 )
+                outcome = batch[0] if batch else None
+                if outcome is None or outcome.status != "ok":
+                    reason = (
+                        outcome.message
+                        if outcome and outcome.message
+                        else "download did not succeed"
+                    )
+                    return SyncAction(op="failed", path=path, reason=reason)
+                new_local_sig = local_signature(target_file)
                 writer.commit(
                     path,
-                    local_sig=local_sigs.get(path) or remote_sigs.get(path),
+                    local_sig=new_local_sig,
                     remote_sig=remote_sigs.get(path),
                     remote_id=remote_id,
                 )
@@ -468,13 +553,25 @@ class SyncEngine:
                     target.unlink()
                 writer.commit(path, local_sig=None, remote_sig=None)
             elif action.op == "delete_remote":
-                self.service.remove(remote_join(remote_root, path), permanent=False)
+                remote_target = remote_id or remote_join(remote_root, path)
+                self.service.remove(remote_target, permanent=False)
                 writer.commit(path, local_sig=None, remote_sig=None)
-            elif action.op in ("noop", "conflict"):
+            elif action.op == "noop":
+                if action.reason == "identical (coalesce)":
+                    writer.commit(
+                        path,
+                        local_sig=local_sigs.get(path),
+                        remote_sig=remote_sigs.get(path),
+                        remote_id=remote_id,
+                    )
+                elif action.reason == "removed both sides":
+                    writer.commit(path, local_sig=None, remote_sig=None)
+                return action
+            elif action.op in ("conflict", "failed"):
                 return action
         except (O2CloudError, OSError) as exc:
             reason = exc.message if isinstance(exc, O2CloudError) else str(exc)
-            return SyncAction(op="conflict", path=path, reason=f"failed: {reason}")
+            return SyncAction(op="failed", path=path, reason=reason)
         return action
 
 

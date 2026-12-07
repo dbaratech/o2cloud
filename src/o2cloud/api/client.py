@@ -20,6 +20,11 @@ carrying the raw SAPI code in ``detail``).
 
 from __future__ import annotations
 
+import contextlib
+import tempfile
+import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -49,6 +54,7 @@ from ..logging import get_logger
 from ..secrets import SecretStore
 
 _log = get_logger()
+_default_sleep: Callable[[float], None] = time.sleep
 
 # Upload multipart part names — CONFIRMED live 2026-07-22 against the real
 # upload host: a "data" part carrying the JSON metadata (wrapped as
@@ -95,6 +101,35 @@ def _map_sapi_error(
     return exc_type(message or f"SAPI error {code}", detail=detail)
 
 
+class _RateLimiter:
+    """Thread-safe minimum-interval throttle driven by ``request_rate_per_sec``."""
+
+    def __init__(
+        self,
+        rate_per_sec: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._min_interval = (1.0 / rate_per_sec) if rate_per_sec > 0 else 0.0
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._last: float | None = None
+
+    def acquire(self) -> None:
+        if self._min_interval <= 0:
+            return
+        with self._lock:
+            now = self._clock()
+            if self._last is not None:
+                wait = self._min_interval - (now - self._last)
+                if wait > 0:
+                    self._sleep(wait)
+                    now = self._clock()
+            self._last = now
+
+
 class SapiClient:
     """Thin, injectable SAPI transport.
 
@@ -111,11 +146,18 @@ class SapiClient:
         *,
         transport: httpx.BaseTransport | None = None,
         upload_transport: httpx.BaseTransport | None = None,
+        _clock: Callable[[], float] = time.monotonic,
+        _sleep: Callable[[float], None] | None = None,
     ) -> None:
         self.config = config
         self.secrets = secret_store
         self._sapi_base = config.base_url.rstrip("/") + "/sapi"
         self._upload_url = config.upload_base_url.rstrip("/") + "/sapi/upload"
+        self._limiter = _RateLimiter(
+            config.request_rate_per_sec,
+            clock=_clock,
+            sleep=_sleep if _sleep is not None else _default_sleep,
+        )
         # HTTP/2 is intentionally OFF: the ``h2`` extra is not a hard dependency,
         # and SAPI is served fine over HTTP/1.1. Flip on once ``httpx[http2]`` is
         # pinned if connection multiplexing becomes worthwhile.
@@ -132,6 +174,10 @@ class SapiClient:
         )
 
     # --- headers / auth ---------------------------------------------------
+    def _device_id_header(self) -> str:
+        raw = self.config.device_id.strip() or "o2cloudcli"
+        return raw if raw.startswith("web-") else f"web-{raw}"
+
     def _default_headers(self) -> dict[str, str]:
         return {"User-Agent": self.config.user_agent, "Accept": "application/json"}
 
@@ -198,6 +244,11 @@ class SapiClient:
                 "rate limited by SAPI (HTTP 429)", detail={"http_status": status}
             )
 
+        # Confirmed live: some SAPI mutations (e.g. folder?action=delete) return
+        # HTTP 200 with an empty body on success.
+        if 200 <= status < 300 and not response.content.strip():
+            return {}
+
         try:
             payload: Any = response.json()
         except ValueError:
@@ -239,6 +290,8 @@ class SapiClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        form_data: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         idempotent: bool | None = None,
     ) -> dict[str, Any]:
         """Perform a SAPI request and return the parsed ``data`` object.
@@ -255,12 +308,16 @@ class SapiClient:
             # Replay the full session cookie jar (JSESSIONID + validationKey + …);
             # set on the client (not per-request, which httpx deprecates).
             self._apply_session_cookies(self._client)
+            self._limiter.acquire()
+            _log.debug("SAPI %s %s action=%s", method, path, (params or {}).get("action", "-"))
             try:
                 response = self._client.request(
                     method,
                     path,
                     params=self._auth_params(params),
                     json=json_body,
+                    data=form_data,
+                    headers=headers,
                 )
             except httpx.TransportError as exc:
                 raise NetworkError(
@@ -289,9 +346,19 @@ class SapiClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        form_data: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         idempotent: bool = False,
     ) -> dict[str, Any]:
-        return self.request("POST", path, params=params, json_body=json_body, idempotent=idempotent)
+        return self.request(
+            "POST",
+            path,
+            params=params,
+            json_body=json_body,
+            form_data=form_data,
+            headers=headers,
+            idempotent=idempotent,
+        )
 
     # --- upload host ------------------------------------------------------
     def upload_save(
@@ -303,10 +370,11 @@ class SapiClient:
     ) -> dict[str, Any]:
         """POST a file to the dedicated upload host (``action=save``).
 
-        Multipart ``FormData`` (CONFIRMED live 2026-07-22): a ``data`` part with
-        JSON ``{"data": {name, size, modificationdate, …}}`` and a ``file`` part
-        with the bytes, ``X-deviceid`` header. Returns the parsed response object
-        ``{success, id, etag, status, type}``.
+        Multipart ``FormData`` (confirmed live against the upload host and the web
+        portal bundle): a ``data`` part carrying JSON
+        ``{"data": {name, size, modificationdate, folderid?}}`` and a ``file`` part
+        with the bytes, ``X-deviceid: web-<id>``, ``Origin``/``Referer`` headers.
+        Returns ``{success, id, etag, status, type}``.
         """
         name = remote_name or source.name
         stat = source.stat()
@@ -314,9 +382,11 @@ class SapiClient:
         # SAPI expects the compact UTC form "YYYYMMDDThhmmssZ" (confirmed live:
         # epoch-ms is rejected with COM-1008 on modificationdate/creationdate).
         ts = datetime.fromtimestamp(stat.st_mtime, tz=UTC).strftime("%Y%m%dT%H%M%SZ")
+        origin = self.config.base_url.rstrip("/")
         headers = {
-            "X-deviceid": self.config.device_id or "o2cloud-cli",
-            "x-funambol-file-size": str(size),
+            "X-deviceid": self._device_id_header(),
+            "Origin": origin,
+            "Referer": origin + "/",
         }
         # Metadata JSON is wrapped in a "data" key (confirmed from real traffic).
         inner: dict[str, Any] = {
@@ -329,6 +399,8 @@ class SapiClient:
             inner.update(extra_metadata)
 
         self._apply_session_cookies(self._upload_client)
+        self._limiter.acquire()
+        _log.debug("SAPI upload %s (%d bytes)", name, size)
         try:
             with source.open("rb") as fh:
                 files = {UPLOAD_PART_FILE: (name, fh, "application/octet-stream")}
@@ -347,16 +419,60 @@ class SapiClient:
         return self._parse_envelope(response)
 
     # --- content download -------------------------------------------------
-    def get_bytes(self, url: str, *, headers: dict[str, str] | None = None) -> httpx.Response:
-        """GET a URL and return the raw response (no envelope parsing)."""
-        try:
-            return self._client.get(url, headers=headers, follow_redirects=True)
-        except httpx.TransportError as exc:
-            # Strip the query — the token lives there — before surfacing the URL.
-            safe = str(httpx.URL(url).copy_with(query=None))
+    @staticmethod
+    def _safe_url(url: str) -> str:
+        """Strip query string (tokens/signatures live there) before surfacing a URL."""
+        return str(httpx.URL(url).copy_with(query=None))
+
+    def _resolve_download_url(self, url: str) -> str:
+        if url.startswith("/"):
+            return self.config.base_url.rstrip("/") + url
+        return url
+
+    @classmethod
+    def _check_download_status(cls, status: int, url: str) -> None:
+        """Map non-2xx download HTTP statuses to the typed error taxonomy."""
+        if 200 <= status < 300:
+            return
+        safe = cls._safe_url(url)
+        if status in (401, 403):
+            raise AuthError(
+                "SAPI rejected the download request (re-authenticate with 'o2cloud login')",
+                detail={"http_status": status, "url": safe},
+            )
+        if status == 404:
+            raise NotFoundError(
+                "remote download URL not found",
+                detail={"http_status": status, "url": safe},
+            )
+        if status == 429:
+            raise RateLimitedError(
+                "rate limited by SAPI (HTTP 429)",
+                detail={"http_status": status, "url": safe},
+            )
+        if status >= 500:
             raise NetworkError(
-                f"transport error downloading content: {exc}", detail={"url": safe}
+                f"SAPI server error during download (HTTP {status})",
+                detail={"http_status": status, "url": safe},
+            )
+        raise ServerError(
+            f"unexpected HTTP {status} during download",
+            detail={"http_status": status, "url": safe},
+        )
+
+    def get_bytes(self, url: str, *, headers: dict[str, str] | None = None) -> httpx.Response:
+        """GET a URL, validate HTTP 2xx, and return the raw response."""
+        self._limiter.acquire()
+        _log.debug("SAPI GET bytes %s", self._safe_url(url))
+        try:
+            response = self._client.get(url, headers=headers, follow_redirects=True)
+        except httpx.TransportError as exc:
+            raise NetworkError(
+                f"transport error downloading content: {exc}",
+                detail={"url": self._safe_url(url)},
             ) from exc
+        self._check_download_status(response.status_code, url)
+        return response
 
     def download_url(self, url: str) -> httpx.Response:
         """Download a media item's ``url`` field (the direct download link).
@@ -368,10 +484,51 @@ class SapiClient:
         makes httpx concatenate the base path (``/sapi``) and hit
         ``/sapi/sapi/...``, which the server answers with the SPA shell (HTML).
         """
-        if url.startswith("/"):
-            url = self.config.base_url.rstrip("/") + url
+        resolved = self._resolve_download_url(url)
         self._apply_session_cookies(self._client)
-        return self.get_bytes(url)
+        return self.get_bytes(resolved)
+
+    def stream_download_url(self, url: str, dest: Path, *, chunk_size: int = 65536) -> int:
+        """Stream a media item's ``url`` to *dest* via a temp file + atomic replace.
+
+        Validates HTTP 2xx before writing, streams in chunks to avoid full-file RAM
+        buffering, and cleans up the partial temp file on any error. Returns the
+        number of bytes written.
+        """
+        resolved = self._resolve_download_url(url)
+        self._apply_session_cookies(self._client)
+        self._limiter.acquire()
+        _log.debug("SAPI stream download %s -> %s", self._safe_url(resolved), dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        written = 0
+        try:
+            with self._client.stream("GET", resolved, follow_redirects=True) as response:
+                self._check_download_status(response.status_code, resolved)
+                with tempfile.NamedTemporaryFile(
+                    dir=dest.parent, prefix=".o2cloud-", suffix=".part", delete=False
+                ) as tmp:
+                    tmp_path = Path(tmp.name)
+                    for chunk in response.iter_bytes(chunk_size=chunk_size):
+                        if chunk:
+                            tmp.write(chunk)
+                            written += len(chunk)
+            if tmp_path is not None:
+                tmp_path.replace(dest)
+            return written
+        except httpx.TransportError as exc:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+            raise NetworkError(
+                f"transport error downloading content: {exc}",
+                detail={"url": self._safe_url(resolved)},
+            ) from exc
+        except BaseException:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+            raise
 
     # --- lifecycle --------------------------------------------------------
     def close(self) -> None:

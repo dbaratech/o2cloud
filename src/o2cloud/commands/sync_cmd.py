@@ -12,7 +12,7 @@ from pathlib import Path
 
 import typer
 
-from ..errors import UsageError
+from ..errors import ConflictError, PartialBatchError, UsageError
 from ..service import O2CloudService
 from ..state import emit_fail
 from ..sync import ConflictResolution, SyncDirection, SyncEngine
@@ -76,6 +76,18 @@ def sync(
         result = plan.to_dict()
         result["dry_run"] = dry_run
         result["direction"] = direction.value
+        if not dry_run:
+            if plan.failures:
+                raise PartialBatchError(
+                    f"sync completed with {len(plan.failures)} failed action(s)",
+                    detail=result,
+                )
+            if plan.conflicts:
+                raise ConflictError(
+                    f"sync completed with {len(plan.conflicts)} unresolved conflict(s) "
+                    "(use --prefer-local or --prefer-remote)",
+                    detail=result,
+                )
         return result
 
     run(state, "sync", _op)

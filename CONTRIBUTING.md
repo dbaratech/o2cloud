@@ -8,7 +8,7 @@ quality gate, and how to propose changes.
 The project targets **Python 3.11+** and is developed with [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/o2cloud/o2cloud
+git clone https://github.com/dbaratech/o2cloud
 cd o2cloud
 uv venv --python 3.11
 uv pip install -e ".[dev]"     # editable install with dev tooling
@@ -59,7 +59,7 @@ you add or correct an endpoint, update that reference in the same change.
 
 - Keep pull requests focused and reasonably small; one logical change per PR.
 - Include tests for new behaviour and keep the gate green.
-- Update the relevant documentation (`README.md`, `docs/*`) when behaviour changes.
+- Update the relevant documentation (`README.md`, `docs/roadmap.md`, `docs/*`) when behaviour or priorities change.
 - Add a `CHANGELOG.md` entry under a new or existing unreleased version heading.
 - Write clear commit messages describing the intent of the change.
 
@@ -87,10 +87,12 @@ After the first successful publish, the pending publisher becomes a regular trus
 
 ### Cutting a release
 
-1. Bump the version in `pyproject.toml`, `src/o2cloud/__init__.py`, and the `user_agent` default in
-   `src/o2cloud/config.py` (all must match; the workflow fails if `pyproject.toml` and the tag differ).
-2. Add a `CHANGELOG.md` entry, commit, and open a PR / merge to `main`.
-3. Create a GitHub Release with a tag `vX.Y.Z` (matching the new version).
+1. Bump `__version__` in `src/o2cloud/__init__.py` (the single source of truth read dynamically by
+   `pyproject.toml` and `src/o2cloud/config.py`; the release workflow fails if `__version__` and the
+   tag differ).
+2. Move entries from `## [Unreleased]` in `CHANGELOG.md` under the new version heading, commit, and
+   open a PR / merge to `main`.
+3. Create a GitHub Release with a tag `vX.Y.Z` (matching `__version__`).
 4. The workflow runs the gate, builds the sdist + wheel, and publishes to PyPI.
 
 ## Reporting bugs and requesting features

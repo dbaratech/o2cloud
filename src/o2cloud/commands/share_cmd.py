@@ -1,37 +1,43 @@
-"""``share create/list/revoke`` — share-link management (best-effort).
-
-The list path uses the confirmed ``media/set?action=list-media-sets`` shape;
-create/revoke are best-effort with ``TODO(live-capture)`` markers in
-:mod:`o2cloud.api.share`.
-"""
+"""``share create/list/revoke`` — share-link management (media sets & shared folders)."""
 
 from __future__ import annotations
 
 import typer
 
+from ..errors import NotFoundError, O2CloudError
+from ..paths import normalize_remote
 from ..service import O2CloudService
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
 from ._run import run
 
-share_app = typer.Typer(no_args_is_help=True, help="Manage share links (best-effort).")
+share_app = typer.Typer(no_args_is_help=True, help="Manage share links for files and folders.")
 
 
 @share_app.command("create")
 def share_create(
     ctx: typer.Context,
-    remote: str = typer.Argument(..., help="Remote item to share."),
+    remote: str = typer.Argument(..., help="Remote file or folder to share."),
     expires: str | None = typer.Option(None, "--expires", help="Expiry (ISO-8601), if supported."),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Create a share link for a remote item."""
+    """Create a share link for a remote file or folder."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
+        norm = normalize_remote(remote)
+        if norm != "/":
+            try:
+                folder_id = svc.resolver.resolve_folder(norm)
+            except NotFoundError:
+                folder_id = None
+            if folder_id is not None:
+                link = svc.share.create(folder_id, expires_at=expires, is_folder=True)
+                return link.model_dump(mode="json")
         item = svc.resolver.resolve_item(remote)
-        link = svc.share.create(item.id, expires_at=expires)
+        link = svc.share.create(item.id, expires_at=expires, is_folder=False)
         return link.model_dump(mode="json")
 
     run(state, "share", _op)
@@ -45,7 +51,7 @@ def share_list(
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """List active share links."""
+    """List active share links (media sets and shared folders)."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     run(
         state,
@@ -58,6 +64,9 @@ def share_list(
 def share_revoke(
     ctx: typer.Context,
     share_id: str = typer.Argument(..., help="Share-link id to revoke."),
+    folder: bool = typer.Option(
+        False, "--folder", help="Revoke a shared-folder link (auto-detected if omitted)."
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -67,8 +76,17 @@ def share_revoke(
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
-        svc.share.revoke(share_id)
-        return {"revoked": share_id}
+        is_folder = folder
+        if not is_folder:
+            try:
+                for link in svc.share.list():
+                    if link.id == share_id:
+                        is_folder = link.kind == "folder"
+                        break
+            except O2CloudError:
+                pass
+        svc.share.revoke(share_id, is_folder=is_folder)
+        return {"revoked": share_id, "kind": "folder" if is_folder else "media"}
 
     run(state, "share", _op, human=f"revoked {share_id}")
 

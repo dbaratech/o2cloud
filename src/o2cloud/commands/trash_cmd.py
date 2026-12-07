@@ -37,7 +37,7 @@ def trash_restore(
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Restore a trashed item (best-effort; see api/trash.py TODO(live-capture))."""
+    """Restore a trashed file or folder."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
 
     def _op(svc: O2CloudService) -> dict[str, object]:

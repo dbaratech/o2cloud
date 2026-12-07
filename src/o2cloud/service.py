@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import enum
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 from .api.auth import AuthApi
@@ -23,9 +24,19 @@ from .api.share import ShareApi
 from .api.trash import TrashApi
 from .config import AppConfig
 from .errors import ConflictError, NotFoundError, O2CloudError, ServerError, UsageError
+from .logging import get_logger
 from .output import BatchItem
-from .paths import PathResolver, normalize_remote, remote_basename, remote_join, remote_parent
+from .paths import (
+    PathResolver,
+    normalize_remote,
+    remote_basename,
+    remote_join,
+    remote_parent,
+    split_segments,
+)
 from .secrets import SecretStore
+
+_log = get_logger()
 
 
 class ConflictPolicy(enum.Enum):
@@ -56,10 +67,29 @@ class ConflictPolicy(enum.Enum):
         return cls.FAIL
 
 
-def _suffixed(name: str) -> str:
-    """Return an auto-suffixed variant of a filename for ``--rename``."""
-    stem, dot, ext = name.partition(".")
-    return f"{stem} (1){dot}{ext}" if dot else f"{name} (1)"
+def _suffixed(name: str, *, attempt: int = 1) -> str:
+    """Return an auto-suffixed variant of a filename for ``--rename``.
+
+    Preserves dotfiles (``.env`` → ``.env (1)``) and splits on the final dot so
+    names with dots stay intact (``v1.2.pdf`` → ``v1.2 (1).pdf``).
+    """
+    if name.startswith(".") and "." not in name[1:]:
+        return f"{name} ({attempt})"
+    stem, dot, ext = name.rpartition(".")
+    if dot and stem:
+        return f"{stem} ({attempt}).{ext}"
+    return f"{name} ({attempt})"
+
+
+def _unique_name(name: str, exists: Callable[[str], bool], *, max_attempts: int = 1000) -> str:
+    """Find the first ``_suffixed`` candidate that does not already exist."""
+    for attempt in range(1, max_attempts + 1):
+        candidate = _suffixed(name, attempt=attempt)
+        if not exists(candidate):
+            return candidate
+    raise ConflictError(
+        f"could not find an unused filename for {name!r} after {max_attempts} attempts"
+    )
 
 
 class O2CloudService:
@@ -118,80 +148,163 @@ class O2CloudService:
                     date=folder.date,
                 )
             )
-        media_items = list(self.media.list(folder_id=folder_id).media)
+        media_items = self.media.list_all(folder_id=folder_id)
         if detail:
             self._enrich_media(media_items)
         entries.extend(media_items)
         return entries
 
     def _enrich_media(self, items: list[MediaItem]) -> None:
-        """Fill name/size/url/etag on sparse media items via batch detail.
+        """Fill name/size/url/etag on sparse media items via batch detail."""
+        self.media.enrich(items)
 
-        Best-effort: groups items by mediatype, one batch detail call per type, and
-        merges the result by id. Any per-group failure leaves those items sparse
-        rather than failing the whole listing.
-        """
-        groups: dict[str, list[str]] = {}
-        for it in items:
-            if it.mediatype and it.mediatype != "folder" and it.id:
-                groups.setdefault(it.mediatype, []).append(it.id)
-        enriched: dict[str, MediaItem] = {}
-        for mtype, ids in groups.items():
-            try:
-                for det in self.media.get_many(ids, mediatype=mtype):
-                    if det.id:
-                        enriched[det.id] = det
-            except O2CloudError:
-                continue  # keep these items sparse
-        for it in items:
-            d = enriched.get(it.id)
-            if d is None:
-                continue
-            it.name = d.name or it.name
-            it.size = d.size if d.size is not None else it.size
-            it.url = d.url or it.url
-            it.etag = d.etag or it.etag
-            it.contenttype = d.contenttype or it.contenttype
+    def ensure_folder(self, remote: str) -> str:
+        """Ensure *remote* folder (and any missing parents) exist; return its id."""
+        parent_id = self.folders.root().id
+        for seg in split_segments(remote):
+            existing: str | None = None
+            for folder in self.folders.list(parent_id=parent_id):
+                if folder.name == seg:
+                    existing = folder.id
+                    break
+            if existing is not None:
+                parent_id = existing
+            else:
+                created = self.folders.create(seg, parent_id=parent_id)
+                parent_id = created.id
+        return parent_id
 
     def tree(self, remote: str, *, detail: bool = True) -> list[MediaItem]:
-        """Recursively list a remote folder (folders expanded depth-first)."""
+        """Recursively list a remote folder (folders expanded depth-first).
+
+        Tracks visited folder ids so a backend that ignores ``parent_id`` and
+        returns root folders again cannot trigger infinite recursion.
+        """
         out: list[MediaItem] = []
-        self._walk(remote, out, detail=detail)
+        start_id = self.resolver.resolve_folder(remote)
+        visited: set[str] = {start_id} if start_id is not None else set()
+        self._walk(remote, out, detail=detail, visited=visited)
         return out
 
-    def _walk(self, remote: str, out: list[MediaItem], *, detail: bool = True) -> None:
+    def _walk(
+        self,
+        remote: str,
+        out: list[MediaItem],
+        *,
+        detail: bool = True,
+        visited: set[str],
+    ) -> None:
         for entry in self.list_dir(remote, detail=detail):
             entry.path = remote_join(remote, entry.name or entry.id)
-            out.append(entry)
             if entry.mediatype == "folder":
-                self._walk(entry.path, out, detail=detail)
+                if entry.id in visited:
+                    _log.debug(
+                        "tree: skipping already-visited folder id=%s path=%s",
+                        entry.id,
+                        entry.path,
+                    )
+                    continue
+                visited.add(entry.id)
+                out.append(entry)
+                self._walk(entry.path, out, detail=detail, visited=visited)
+            else:
+                out.append(entry)
 
     def stat(self, remote: str) -> MediaItem:
         """Return metadata for a remote file or folder."""
         norm = normalize_remote(remote)
+        if norm == "/":
+            root = self.folders.root()
+            return MediaItem(id=root.id, name="/", mediatype="folder", date=root.date)
         try:
             folder_id = self.resolver.resolve_folder(norm)
         except NotFoundError:
-            folder_id = None
+            pass
         else:
-            # It resolved as a folder path.
-            if folder_id is not None:
-                return MediaItem(id=folder_id, name=remote_basename(norm), mediatype="folder")
-        return self.resolver.resolve_item(norm)
+            return MediaItem(id=folder_id, name=remote_basename(norm), mediatype="folder")
+        item = self.resolver.resolve_item(norm)
+        if item.name is None or item.size is None:
+            try:
+                return self.media.get(item.id, mediatype=item.mediatype or "file")
+            except O2CloudError:
+                return item
+        return item
 
     # --- transfers (batch, conflict-aware) --------------------------------
     def upload(
-        self, sources: list[Path], remote_dest: str, *, policy: ConflictPolicy
+        self,
+        sources: list[Path],
+        remote_dest: str,
+        *,
+        policy: ConflictPolicy,
+        recursive: bool = False,
     ) -> list[BatchItem]:
-        """Upload one or more local files to a remote folder path."""
+        """Upload one or more local files (or directories with ``recursive=True``)."""
+        items: list[BatchItem] = []
+        valid_sources: list[Path] = []
+        for source in sources:
+            if not source.exists():
+                items.append(
+                    BatchItem.failed(str(source), NotFoundError(f"no such local file: {source}"))
+                )
+            elif source.is_dir() and not recursive:
+                items.append(
+                    BatchItem.failed(
+                        str(source),
+                        UsageError(
+                            f"{source} is a directory (pass --recursive / -r to upload directories)"
+                        ),
+                    )
+                )
+            else:
+                valid_sources.append(source)
+
+        if not valid_sources:
+            return items
+
         try:
             folder_id = self.resolver.resolve_folder(remote_dest)
         except NotFoundError as exc:
-            return [BatchItem.failed(str(s), exc) for s in sources]
+            items.extend(BatchItem.failed(str(s), exc) for s in valid_sources)
+            return items
 
-        items: list[BatchItem] = []
-        for source in sources:
+        for source in valid_sources:
+            if source.is_dir():
+                items.extend(self._upload_dir(source, remote_dest, policy))
+                continue
             items.append(self._upload_one(source, remote_dest, folder_id, policy))
+        return items
+
+    def _upload_dir(
+        self, source_dir: Path, remote_dest: str, policy: ConflictPolicy
+    ) -> list[BatchItem]:
+        """Recursively upload *source_dir* under *remote_dest*."""
+        root_remote = remote_join(remote_dest, source_dir.name)
+        try:
+            root_folder_id = self.ensure_folder(root_remote)
+        except O2CloudError as exc:
+            return [BatchItem.failed(str(source_dir), exc)]
+
+        files = [p for p in sorted(source_dir.rglob("*")) if p.is_file()]
+        if not files:
+            return [BatchItem.ok(str(source_dir), message=f"created empty dir → {root_remote}")]
+
+        folder_cache: dict[str, str | None] = {root_remote: root_folder_id}
+        items: list[BatchItem] = []
+        for file_path in files:
+            rel_parent = file_path.relative_to(source_dir).parent.as_posix()
+            target_remote = (
+                remote_join(root_remote, rel_parent) if rel_parent != "." else root_remote
+            )
+            if target_remote not in folder_cache:
+                try:
+                    folder_cache[target_remote] = self.ensure_folder(target_remote)
+                except O2CloudError as exc:
+                    items.append(BatchItem.failed(str(file_path), exc))
+                    continue
+            items.append(
+                self._upload_one(file_path, target_remote, folder_cache[target_remote], policy)
+            )
         return items
 
     def _upload_one(
@@ -204,7 +317,12 @@ class O2CloudService:
         remote_path = remote_join(remote_dest, remote_name)
         exists = self._remote_exists(remote_path)
         if exists:
-            resolved = self._resolve_conflict(remote_path, remote_name, policy)
+            resolved = self._resolve_conflict(
+                remote_path,
+                remote_name,
+                policy,
+                exists=lambda cand: self._remote_exists(remote_join(remote_dest, cand)),
+            )
             if isinstance(resolved, BatchItem):
                 return resolved
             remote_name = resolved
@@ -212,6 +330,8 @@ class O2CloudService:
             result = self.media.upload(source, remote_name=remote_name, folder_id=folder_id)
         except O2CloudError as exc:
             return BatchItem.failed(target, exc)
+        except OSError as exc:
+            return BatchItem.failed(target, UsageError(f"cannot read local file {source}: {exc}"))
         return BatchItem.ok(
             target,
             message=f"uploaded → {remote_join(remote_dest, remote_name)}",
@@ -257,17 +377,27 @@ class O2CloudService:
         else:
             dest = local_dest
         if dest.exists():
-            resolved = self._resolve_conflict(str(dest), name, policy)
+            resolved = self._resolve_conflict(
+                str(dest),
+                name,
+                policy,
+                exists=lambda cand: dest.with_name(cand).exists(),
+            )
             if isinstance(resolved, BatchItem):
                 return resolved
             dest = dest.with_name(resolved)
         try:
-            response = self._client.download_url(detail.url)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(response.content)
+            written = self._client.stream_download_url(detail.url, dest)
         except O2CloudError as exc:
             return BatchItem.failed(remote, exc)
-        return BatchItem.ok(remote, message=f"downloaded → {dest}")
+        except OSError as exc:
+            return BatchItem.failed(remote, UsageError(f"cannot write local file {dest}: {exc}"))
+        return BatchItem.ok(
+            remote,
+            message=f"downloaded → {dest}",
+            path=str(dest),
+            bytes=written,
+        )
 
     # --- conflict helpers -------------------------------------------------
     def _remote_exists(self, remote_path: str) -> bool:
@@ -277,13 +407,29 @@ class O2CloudService:
             return False
         return True
 
-    def _resolve_conflict(self, target: str, name: str, policy: ConflictPolicy) -> BatchItem | str:
+    def _folder_exists(self, remote_path: str) -> bool:
+        try:
+            folder_id = self.resolver.resolve_folder(remote_path)
+        except NotFoundError:
+            return False
+        return folder_id is not None
+
+    def _resolve_conflict(
+        self,
+        target: str,
+        name: str,
+        policy: ConflictPolicy,
+        *,
+        exists: Callable[[str], bool] | None = None,
+    ) -> BatchItem | str:
         """Apply the conflict policy; return a terminal BatchItem or a new name."""
         if policy is ConflictPolicy.FORCE:
             return name
         if policy is ConflictPolicy.SKIP:
             return BatchItem.skipped(target, message="destination exists (--skip)")
         if policy is ConflictPolicy.RENAME:
+            if exists is not None:
+                return _unique_name(name, exists)
             return _suffixed(name)
         return BatchItem.conflict(
             target, message="destination exists (use --force/--skip/--rename)"
@@ -297,30 +443,128 @@ class O2CloudService:
         parent_id = self.resolver.resolve_folder(parent)
         self.folders.create(name, parent_id=parent_id)
 
-    def move(self, src: str, dst: str, *, policy: ConflictPolicy) -> None:
-        """Move/rename a remote item between folders (add-item + remove-item)."""
-        item = self.resolver.resolve_item(src)
-        dst_norm = normalize_remote(dst)
-        if self._remote_exists(dst_norm) and policy is ConflictPolicy.FAIL:
-            raise ConflictError(f"destination exists: {dst_norm}", detail={"dst": dst_norm})
-        dst_folder = self.resolver.resolve_folder(remote_parent(dst_norm))
-        src_folder = item.folder_id
-        if dst_folder is not None:
-            self.folders.add_item(dst_folder, item.id)
-        if src_folder is not None and src_folder != dst_folder:
-            self.folders.remove_item(src_folder, item.id)
+    def move(self, src: str, dst: str, *, policy: ConflictPolicy) -> str:
+        """Move and/or rename a remote file, or rename a folder in place.
 
-    def copy(self, src: str, dst: str, *, policy: ConflictPolicy) -> None:
-        """Server-side copy a remote item into the destination folder."""
-        item = self.resolver.resolve_item(src)
+        Files use the confirmed ``POST /sapi/upload/<type>?action=save-metadata``
+        endpoint (updating ``folderid`` and/or ``name``). Folders use
+        ``POST /sapi/media/folder?action=save``. Returns ``"ok"`` or ``"skipped"``.
+        """
+        src_norm = normalize_remote(src)
         dst_norm = normalize_remote(dst)
-        if self._remote_exists(dst_norm) and policy is ConflictPolicy.FAIL:
-            raise ConflictError(f"destination exists: {dst_norm}", detail={"dst": dst_norm})
-        dst_folder = self.resolver.resolve_folder(remote_parent(dst_norm))
-        self.media.copy(item.id, folder_id=dst_folder)
+        if src_norm == "/":
+            raise UsageError("cannot move the root folder '/'")
+
+        # Folder path? Only same-parent rename is supported by the observed SAPI.
+        try:
+            src_folder_id: str | None = self.resolver.resolve_folder(src_norm)
+        except NotFoundError:
+            src_folder_id = None
+
+        if src_folder_id is not None:
+            src_parent = remote_parent(src_norm)
+            dst_parent = remote_parent(dst_norm)
+            if src_parent != dst_parent:
+                raise UsageError(
+                    "moving a folder to a different parent is not supported by the "
+                    "observed SAPI; only same-parent folder rename is supported"
+                )
+            parent_id = self.resolver.resolve_folder(src_parent)
+            target_name = remote_basename(dst_norm)
+            if self._folder_exists(dst_norm):
+                if policy is ConflictPolicy.FAIL:
+                    raise ConflictError(
+                        f"destination folder exists: {dst_norm}", detail={"dst": dst_norm}
+                    )
+                if policy is ConflictPolicy.SKIP:
+                    return "skipped"
+                if policy is ConflictPolicy.RENAME:
+                    target_name = _unique_name(
+                        target_name,
+                        lambda cand: self._folder_exists(remote_join(dst_parent, cand)),
+                    )
+            self.folders.rename(src_folder_id, target_name, parent_id=parent_id)
+            return "ok"
+
+        item = self.resolver.resolve_item(src_norm)
+        dst_parent = remote_parent(dst_norm)
+        dst_folder = self.resolver.resolve_folder(dst_parent)
+        target_name = remote_basename(dst_norm)
+
+        try:
+            existing = self.resolver.resolve_item(dst_norm)
+        except NotFoundError:
+            existing = None
+        if existing is not None and existing.id != item.id:
+            if policy is ConflictPolicy.FAIL:
+                raise ConflictError(f"destination exists: {dst_norm}", detail={"dst": dst_norm})
+            if policy is ConflictPolicy.SKIP:
+                return "skipped"
+            if policy is ConflictPolicy.RENAME:
+                target_name = _unique_name(
+                    target_name,
+                    lambda cand: self._remote_exists(remote_join(dst_parent, cand)),
+                )
+
+        src_folder = item.folder_id or self.resolver.resolve_folder(remote_parent(src_norm))
+        name_changed = target_name != (item.name or remote_basename(src_norm))
+        folder_changed = dst_folder != src_folder
+        if not name_changed and not folder_changed:
+            return "ok"
+
+        self.media.update_metadata(
+            item.id,
+            mediatype=item.mediatype or "file",
+            name=target_name if name_changed else None,
+            folder_id=dst_folder if folder_changed else None,
+        )
+        return "ok"
+
+    def copy(self, src: str, dst: str, *, policy: ConflictPolicy) -> str:
+        """Server-side copy a remote item into the destination folder.
+
+        Uses ``POST /sapi/media/file?action=copy {data:{id, parentid, name}}``.
+        Returns ``"ok"`` when copied or ``"skipped"`` under ``--skip``.
+        """
+        src_norm = normalize_remote(src)
+        item = self.resolver.resolve_item(src_norm)
+        dst_norm = normalize_remote(dst)
+        dst_parent = remote_parent(dst_norm)
+        dst_folder = self.resolver.resolve_folder(dst_parent)
+        src_folder = item.folder_id or self.resolver.resolve_folder(remote_parent(src_norm))
+        target_name = remote_basename(dst_norm)
+
+        try:
+            existing = self.resolver.resolve_item(dst_norm)
+        except NotFoundError:
+            existing = None
+        if existing is not None and (existing.id != item.id or src_folder == dst_folder):
+            if policy is ConflictPolicy.FAIL:
+                raise ConflictError(f"destination exists: {dst_norm}", detail={"dst": dst_norm})
+            if policy is ConflictPolicy.SKIP:
+                return "skipped"
+            if policy is ConflictPolicy.RENAME:
+                target_name = _unique_name(
+                    target_name,
+                    lambda cand: self._remote_exists(remote_join(dst_parent, cand)),
+                )
+
+        self.media.copy(item.id, folder_id=dst_folder, name=target_name)
+        return "ok"
 
     def remove(self, remote: str, *, permanent: bool = False) -> None:
-        item = self.resolver.resolve_item(remote)
+        """Delete a remote file or folder (soft-delete to trash by default)."""
+        norm = normalize_remote(remote)
+        if norm == "/":
+            raise UsageError("cannot remove the root folder '/'")
+        try:
+            folder_id = self.resolver.resolve_folder(norm)
+        except NotFoundError:
+            folder_id = None
+        if folder_id is not None:
+            self.folders.delete(folder_id, permanent=permanent)
+            return
+        item = self.resolver.resolve_item(norm)
         self.media.delete(item.id, permanent=permanent, mediatype=item.mediatype or "file")
 
     def search(self, query: str) -> list[MediaItem]:

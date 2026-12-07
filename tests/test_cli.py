@@ -149,7 +149,10 @@ def test_login_import_token_persists_and_reports_ok() -> None:
     assert SecretStore("default").token == TOKEN
 
 
-def test_login_browser_mode_is_auth_error_without_token() -> None:
+def test_login_browser_mode_is_auth_error_without_playwright(monkeypatch) -> None:
+    from o2cloud.auth import browser
+
+    monkeypatch.setattr(browser, "is_available", lambda: False)
     result = runner.invoke(app, ["login", "--json"])
     assert result.exit_code == 2
     assert _json(result.stdout)["error"]["code"] == "auth"
@@ -163,10 +166,14 @@ def test_logout_clears_session() -> None:
 
 
 def test_sync_dry_run_reports_plan_when_authenticated() -> None:
-    # Empty local + empty remote (root needs no folder call) → empty plan.
     with respx.mock:
         SecretStore("default").set("token", TOKEN)
-        respx.post(f"{SAPI}/media/folder").mock(
+        respx.get(f"{SAPI}/media/folder/root").mock(
+            return_value=httpx.Response(
+                200, json={"data": {"folders": [{"id": 1, "name": "/"}]}, "responsetime": 1}
+            )
+        )
+        respx.get(f"{SAPI}/media/folder").mock(
             return_value=httpx.Response(200, json={"data": {"folders": []}, "responsetime": 1})
         )
         respx.get(f"{SAPI}/media").mock(
@@ -179,3 +186,173 @@ def test_sync_dry_run_reports_plan_when_authenticated() -> None:
     payload = _json(result.stdout)
     assert payload["data"]["dry_run"] is True
     assert payload["data"]["direction"] == "up"
+
+
+def test_sync_cli_exits_4_on_conflict_and_8_on_failure(tmp_path) -> None:
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "a.txt").write_text("local-123")
+
+    # 1) Conflict: remote has differing size -> exit 4.
+    with respx.mock:
+        SecretStore("default").set("token", TOKEN)
+        respx.get(f"{SAPI}/media/folder/root").mock(
+            return_value=httpx.Response(
+                200, json={"data": {"folders": [{"id": 1, "name": "/"}]}, "responsetime": 1}
+            )
+        )
+        respx.get(f"{SAPI}/media/folder").mock(
+            return_value=httpx.Response(200, json={"data": {"folders": []}, "responsetime": 1})
+        )
+        respx.get(f"{SAPI}/media").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": {"media": [{"id": "r1", "mediatype": "file"}], "more": False}},
+            )
+        )
+        respx.post(f"{SAPI}/media/file").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "files": [{"id": "r1", "name": "a.txt", "size": 999, "mediatype": "file"}]
+                    }
+                },
+            )
+        )
+        result = runner.invoke(app, ["sync", str(local), "/", "--two-way", "--json"])
+    assert result.exit_code == 4
+    payload = _json(result.stdout)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "conflict"
+    assert payload["error"]["detail"]["conflicts"] == 1
+
+    # 2) Failure: upload returns 500 -> exit 8.
+    with respx.mock:
+        SecretStore("default").set("token", TOKEN)
+        respx.get(f"{SAPI}/media/folder/root").mock(
+            return_value=httpx.Response(
+                200, json={"data": {"folders": [{"id": 1, "name": "/"}]}, "responsetime": 1}
+            )
+        )
+        respx.get(f"{SAPI}/media/folder").mock(
+            return_value=httpx.Response(200, json={"data": {"folders": []}, "responsetime": 1})
+        )
+        respx.get(f"{SAPI}/media").mock(
+            return_value=httpx.Response(
+                200, json={"data": {"media": [], "more": False}, "responsetime": 1}
+            )
+        )
+        respx.post("https://upload.cloud.o2online.es/sapi/upload").mock(
+            return_value=httpx.Response(500, text="boom")
+        )
+        result2 = runner.invoke(app, ["sync", str(local), "/", "--up", "--json"])
+    assert result2.exit_code == 8
+    payload2 = _json(result2.stdout)
+    assert payload2["ok"] is False
+    assert payload2["error"]["code"] == "partial_failure"
+    assert payload2["error"]["detail"]["failures"] == 1
+
+
+@respx.mock
+def test_account_and_whoami_cli_json() -> None:
+    SecretStore("default").set("token", TOKEN)
+    respx.get(f"{SAPI}/profile").mock(
+        return_value=httpx.Response(
+            200,
+            json={"data": {"userid": "u1", "username": "alice"}, "responsetime": 1},
+        )
+    )
+    respx.get(f"{SAPI}/subscription/plan").mock(
+        return_value=httpx.Response(
+            200,
+            json={"data": {"plans": [{"name": "10TB", "quota": 10}]}, "responsetime": 1},
+        )
+    )
+    acct = runner.invoke(app, ["account", "--json"])
+    assert acct.exit_code == 0
+    assert _json(acct.stdout)["data"]["account"]["userid"] == "u1"
+    assert _json(acct.stdout)["data"]["plans"][0]["name"] == "10TB"
+
+    who = runner.invoke(app, ["whoami", "--json"])
+    assert who.exit_code == 0
+    assert _json(who.stdout)["data"]["username"] == "alice"
+
+
+@respx.mock
+def test_login_import_cookie_cli_json() -> None:
+    cookie = f"JSESSIONID=S1.node1; validationKey={TOKEN}"
+    res = runner.invoke(app, ["login", "--import-cookie", cookie, "--json"])
+    assert res.exit_code == 0
+    assert _json(res.stdout)["data"]["mode"] == "import-cookie"
+    assert SecretStore("default").cookie == cookie
+
+
+@respx.mock
+def test_trash_empty_requires_yes_and_runs_with_yes() -> None:
+    SecretStore("default").set("token", TOKEN)
+    no_yes = runner.invoke(app, ["trash", "empty", "--json"])
+    assert no_yes.exit_code == 1
+    assert _json(no_yes.stdout)["error"]["code"] == "usage"
+
+    def _trash_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("action") == "empty":
+            return httpx.Response(200, json={"data": {"success": True}, "responsetime": 1})
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "entries": [
+                        {"id": "t1", "name": "pic.jpg", "type": "media", "mediatype": "picture"}
+                    ]
+                },
+                "responsetime": 1,
+            },
+        )
+
+    trash_route = respx.post(f"{SAPI}/media/trash").mock(side_effect=_trash_handler)
+    yes = runner.invoke(app, ["trash", "empty", "--yes", "--json"])
+    assert yes.exit_code == 0
+    assert _json(yes.stdout)["data"] == {"emptied": True, "removed": 1}
+    assert trash_route.calls.last.request.url.params["action"] == "empty"
+
+
+@respx.mock
+def test_mv_and_cp_skip_cli_json() -> None:
+    SecretStore("default").set("token", TOKEN)
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=httpx.Response(
+            200, json={"data": {"folders": [{"id": 1, "name": "/"}]}, "responsetime": 1}
+        )
+    )
+    respx.get(f"{SAPI}/media/folder").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {"folders": [{"id": 7, "name": "Dest", "parentid": 1}]},
+                "responsetime": 1,
+            },
+        )
+    )
+    respx.get(f"{SAPI}/media").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "media": [
+                        {"id": "m1", "name": "a.txt", "mediatype": "file"},
+                        {"id": "m2", "name": "dup.txt", "mediatype": "file"},
+                    ],
+                    "more": False,
+                },
+                "responsetime": 1,
+            },
+        )
+    )
+    mv_res = runner.invoke(app, ["mv", "/a.txt", "/Dest/dup.txt", "--skip", "--json"])
+    assert mv_res.exit_code == 0
+    assert _json(mv_res.stdout)["data"]["status"] == "skipped"
+
+    cp_res = runner.invoke(app, ["cp", "/a.txt", "/Dest/dup.txt", "--skip", "--json"])
+    assert cp_res.exit_code == 0
+    assert _json(cp_res.stdout)["data"]["status"] == "skipped"

@@ -70,6 +70,7 @@ uv run pytest -q        # tests
 
 ## Coverage
 
-The suite aims for meaningful coverage of the infrastructure, the output contract, the CLI surface,
-and the SAPI client. Endpoints that are still best-effort (for example `search` and `share`, pending
-further capture) are covered as far as the observed behaviour allows.
+The suite aims for high coverage of the infrastructure, the output contract, the CLI surface, the
+service/sync layers, and the SAPI client (tracked in [`roadmap.md`](roadmap.md)). Endpoints that are
+still best-effort (`share`, `trash`, `search`, pending further live capture) are covered against
+their documented request/response shapes via `respx`.

@@ -1,4 +1,4 @@
-"""``account`` / ``quota`` — account & storage commands (stubbed)."""
+"""``account`` / ``quota`` — account profile, subscription plan, and storage usage."""
 
 from __future__ import annotations
 

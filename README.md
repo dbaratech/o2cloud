@@ -21,11 +21,15 @@ reliably.
 > It is intended for an account owner to access **their own data**. You are responsible for complying
 > with **O2's Terms of Service** and applicable law. **Use at your own risk.**
 
-The full command set is implemented and verified end-to-end against a live account (including a
-byte-exact upload/download cycle). Known limitations: after an upload a file may take a few seconds to
-appear in listings (server-side validation); `search` and `share` are best-effort pending further
-capture; and authentication has no silent refresh — a human re-runs `o2cloud login` (SMS) when the
-session expires.
+The full command set is implemented and aligned with the live O2 Cloud SAPI (browser login, `quota`,
+`account`/`whoami`, hierarchical `ls`/`tree`/`mkdir`/`mv`/`cp`/`rm`, byte-exact `upload`/`download`,
+`share` for files & folders, `trash`, and 3-way `sync`). Known limitations: after an upload a file
+may take a few seconds to appear in listings (server-side validation); `search` filters client-side
+over enriched listings (O2 SAPI has no server search endpoint); and authentication has no silent
+refresh — a human re-runs `o2cloud login` (SMS) when the session expires.
+
+See [`docs/roadmap.md`](docs/roadmap.md) for the live capability matrix and prioritized development
+backlog (`P0`–`P3`).
 
 ## Features
 
@@ -190,8 +194,9 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full development workflow, and
 
 ## Documentation
 
+- [`docs/roadmap.md`](docs/roadmap.md) — implemented capability matrix and prioritized pending work (`P0`–`P3`).
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — architecture and design.
-- [`docs/api-reference.md`](docs/api-reference.md) — the observed SAPI contract.
+- [`docs/api-reference.md`](docs/api-reference.md) — the observed SAPI contract (confirmed vs best-effort).
 - [`docs/apk-analysis.md`](docs/apk-analysis.md) — Android app analysis and headless-feasibility verdict.
 - [`docs/agent-usage.md`](docs/agent-usage.md) — driving `o2cloud` from an agent or script.
 - [`docs/testing.md`](docs/testing.md) — testing guide.

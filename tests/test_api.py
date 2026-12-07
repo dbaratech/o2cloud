@@ -76,18 +76,22 @@ def test_plan_parsing() -> None:
 
 
 @respx.mock
-def test_folder_listing_parsing() -> None:
-    respx.post(f"{SAPI}/media/folder").mock(
+def test_folder_listing_uses_root_and_parentid() -> None:
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=_ok({"folders": [{"id": 1, "name": "/", "magic": True}]})
+    )
+    list_route = respx.get(f"{SAPI}/media/folder").mock(
         return_value=_ok(
             {
                 "folders": [
                     {
                         "name": "Pictures",
                         "id": 1001,
+                        "parentid": 1,
                         "status": "N",
                         "magic": True,
                         "offline": False,
-                        "creationdate": 1600000000000,
+                        "creationdate": "20260722T000000Z",
                         "date": 1600000000000,
                     }
                 ]
@@ -98,15 +102,24 @@ def test_folder_listing_parsing() -> None:
         folders = list(FoldersApi(client).list())
     assert folders[0].name == "Pictures"
     assert folders[0].id == "1001"  # numeric id coerced to str
+    assert folders[0].parent_id == "1"
     assert folders[0].magic is True
+    assert list_route.calls.last.request.url.params["action"] == "list"
+    assert list_route.calls.last.request.url.params["parentid"] == "1"
 
 
 @respx.mock
-def test_folder_create() -> None:
-    route = respx.post(f"{SAPI}/media/folder").mock(return_value=_ok({"id": 2002, "name": "New"}))
+def test_folder_create_unwraps_folder_object() -> None:
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=_ok({"folders": [{"id": 1, "name": "/", "magic": True}]})
+    )
+    route = respx.post(f"{SAPI}/media/folder").mock(
+        return_value=_ok({"folder": {"id": 2002, "name": "New"}, "success": "ok"})
+    )
     with _client() as client:
         folder = FoldersApi(client).create("New")
     assert folder.id == "2002"
+    assert folder.name == "New"
     assert route.calls.last.request.url.params["action"] == "save"
 
 
@@ -168,12 +181,44 @@ def test_upload_choreography_saves_then_validates(tmp_path: Path) -> None:
 
 @respx.mock
 def test_delete_soft_by_default_and_permanent() -> None:
-    route = respx.post(f"{SAPI}/media/file").mock(return_value=_ok({"success": True}))
+    soft_route = respx.post(f"{SAPI}/media/picture").mock(return_value=_ok({"success": True}))
+    hard_route = respx.post(f"{SAPI}/media").mock(return_value=_ok({"success": True}))
     with _client() as client:
-        MediaApi(client).delete("m1")
-        assert route.calls.last.request.url.params["action"] == "softdelete"
-        MediaApi(client).delete("m1", permanent=True)
-        assert route.calls.last.request.url.params["action"] == "delete"
+        MediaApi(client).delete("m1", mediatype="picture")
+        assert soft_route.calls.last.request.url.params["action"] == "delete"
+        assert soft_route.calls.last.request.url.params["softdelete"] == "true"
+        MediaApi(client).delete("m1", permanent=True, mediatype="picture")
+        assert hard_route.calls.last.request.url.params["action"] == "delete"
+
+
+@respx.mock
+def test_media_get_many_supports_all_mediatype_plurals() -> None:
+    respx.post(f"{SAPI}/media/picture").mock(
+        return_value=_ok(
+            {
+                "pictures": [
+                    {"id": "p1", "name": "cat.jpg", "size": 42, "folder": 7, "mediatype": "picture"}
+                ]
+            }
+        )
+    )
+    respx.post(f"{SAPI}/media/video").mock(
+        return_value=_ok(
+            {"videos": [{"id": "v1", "name": "clip.mp4", "size": 99, "mediatype": "video"}]}
+        )
+    )
+    with _client() as client:
+        pics = list(MediaApi(client).get_many(["p1"], mediatype="picture"))
+        vids = list(MediaApi(client).get_many(["v1"], mediatype="video"))
+    assert pics[0].name == "cat.jpg" and pics[0].folder_id == "7"
+    assert vids[0].name == "clip.mp4"
+
+
+@respx.mock
+def test_media_count_by_type() -> None:
+    respx.get(f"{SAPI}/media/picture").mock(return_value=_ok({"count": 42}))
+    with _client() as client:
+        assert MediaApi(client).count(mediatype="picture") == 42
 
 
 @respx.mock
@@ -203,3 +248,96 @@ def test_search_is_client_side_filter() -> None:
     with _client() as client:
         hits = list(MediaApi(client).search("report"))
     assert [h.id for h in hits] == ["m1"]
+
+
+@respx.mock
+def test_search_enriches_sparse_media_items() -> None:
+    respx.get(f"{SAPI}/media").mock(
+        return_value=_ok(
+            {
+                "media": [{"id": "m1", "mediatype": "file"}, {"id": "m2", "mediatype": "file"}],
+                "more": False,
+            }
+        )
+    )
+    respx.post(f"{SAPI}/media/file").mock(
+        return_value=_ok(
+            {
+                "files": [
+                    {"id": "m1", "name": "invoice-2026.pdf", "mediatype": "file"},
+                    {"id": "m2", "name": "notes.txt", "mediatype": "file"},
+                ]
+            }
+        )
+    )
+    with _client() as client:
+        hits = list(MediaApi(client).search("invoice"))
+    assert [h.id for h in hits] == ["m1"]
+    assert hits[0].name == "invoice-2026.pdf"
+
+
+@respx.mock
+def test_media_list_all_paginates_while_more_is_true() -> None:
+    def _pages(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params.get("offset", "0"))
+        if offset == 0:
+            return _ok(
+                {
+                    "media": [
+                        {"id": "m1", "mediatype": "file"},
+                        {"id": "m2", "mediatype": "file"},
+                    ],
+                    "more": True,
+                }
+            )
+        return _ok({"media": [{"id": "m3", "mediatype": "file"}], "more": False})
+
+    route = respx.get(f"{SAPI}/media").mock(side_effect=_pages)
+    with _client() as client:
+        items = MediaApi(client).list_all(page_size=2)
+    assert [m.id for m in items] == ["m1", "m2", "m3"]
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_media_list_all_guards_against_repeated_page_loop() -> None:
+    """If the server ignores offset= and repeats the same page, list_all stops cleanly."""
+    route = respx.get(f"{SAPI}/media").mock(
+        return_value=_ok({"media": [{"id": "m1", "mediatype": "file"}], "more": True})
+    )
+    with _client() as client:
+        items = MediaApi(client).list_all(page_size=1)
+    assert [m.id for m in items] == ["m1"]
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_folder_rename_delete_and_item_membership() -> None:
+    route = respx.post(f"{SAPI}/media/folder").mock(
+        return_value=_ok({"folder": {"id": 7, "name": "Renamed"}})
+    )
+    with _client() as client:
+        api = FoldersApi(client)
+        renamed = api.rename("7", "Renamed", parent_id="1")
+        assert renamed.name == "Renamed"
+        api.delete("7", permanent=False)
+        assert route.calls.last.request.url.params["action"] == "softdelete"
+        api.delete("7", permanent=True)
+        assert route.calls.last.request.url.params["action"] == "delete"
+        api.add_item("7", "m1")
+        assert route.calls.last.request.url.params["action"] == "add-item"
+        api.remove_item("7", "m1")
+        assert route.calls.last.request.url.params["action"] == "remove-item"
+
+
+@respx.mock
+def test_media_copy_sends_parentid_and_name() -> None:
+    import json
+
+    route = respx.post(f"{SAPI}/media/file").mock(return_value=_ok({"files": [{"id": "m2"}]}))
+    with _client() as client:
+        copied = MediaApi(client).copy("m1", folder_id="7", name="copy.txt")
+    assert copied.id == "m2"
+    assert route.calls.last.request.url.params["action"] == "copy"
+    body = json.loads(route.calls.last.request.content)
+    assert body == {"data": {"id": "m1", "parentid": 7, "name": "copy.txt"}}

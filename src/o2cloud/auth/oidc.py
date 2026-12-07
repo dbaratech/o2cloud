@@ -23,9 +23,9 @@ Confirmed flow (see ``docs/api-reference.md`` § Authentication)
 6. Subsequent ``/sapi/*`` calls reuse that session.
 
 Because ``acr_values=2`` mandates SMS OTP, non-interactive DNI+password auth is
-impossible; the CLI drives the real login page and captures the resulting SAPI
-token. ``--import-cookie`` is the manual stop-gap; app long-lived-token reuse
-(Path B) is the headless goal.
+impossible; ``o2cloud login`` drives a real browser (Playwright) and harvests the
+resulting SAPI session cookies, with ``--import-cookie`` as the manual fallback.
+Silent mobile-app OAuth2 refresh was evaluated and ruled out in ``docs/apk-analysis.md``.
 """
 
 from __future__ import annotations

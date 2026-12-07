@@ -68,15 +68,15 @@ class PathResolver:
         self._folders = folders
         self._media = media
 
-    def resolve_folder(self, path: str) -> str | None:
-        """Resolve a folder path to its id (``None`` = account root).
+    def resolve_folder(self, path: str) -> str:
+        """Resolve a folder path to its concrete SAPI folder id.
 
-        Walks one folder level at a time, forwarding the parent id to the folder
-        listing. Raises :class:`NotFoundError` if any segment is missing.
+        Root (``/``) resolves via ``GET /sapi/media/folder/root?action=get``; each
+        segment walks direct children via ``GET /sapi/media/folder?action=list&parentid=``.
+        Raises :class:`NotFoundError` if any segment is missing.
         """
-        segments = split_segments(path)
-        parent_id: str | None = None
-        for seg in segments:
+        parent_id = self._folders.root().id
+        for seg in split_segments(path):
             folder = self._find_child(seg, parent_id)
             if folder is None:
                 raise NotFoundError(
@@ -86,30 +86,57 @@ class PathResolver:
             parent_id = folder.id
         return parent_id
 
-    def _find_child(self, name: str, parent_id: str | None) -> Folder | None:
+    def _find_child(self, name: str, parent_id: str) -> Folder | None:
         for folder in self._folders.list(parent_id=parent_id):
             if folder.name == name:
                 return folder
         return None
 
     def resolve_item(self, path: str, *, limit: int = 500) -> MediaItem:
-        """Best-effort locate a media item by its remote basename.
+        """Locate a media item by remote path or bare item id.
 
-        TODO(live-capture): media listings are sparse (no name), so this matches
-        on any name/path metadata already present and falls back to the item id.
-        A confirmed per-folder named listing would make this exact.
+        Lists only the parent folder (``folderid=<parent_id>``) instead of scanning
+        the entire account, enriches sparse items on demand for filename matching,
+        and falls back to direct id lookup when a bare id is given.
         """
-        target = remote_basename(path)
-        listing = self._media.list(limit=limit)
-        for item in listing.media:
-            if item.name == target or item.id == target:
-                return item
-            if item.path and remote_basename(item.path) == target:
-                return item
+        norm = normalize_remote(path)
+        target = remote_basename(norm)
+        parent_path = remote_parent(norm)
+        parent_id = self.resolve_folder(parent_path)
+
+        items = self._media.list_all(page_size=limit, folder_id=parent_id)
+        found = _match_item(items, target)
+        if found is not None:
+            return found
+
+        sparse = [it for it in items if not it.name and it.mediatype and it.id]
+        if sparse:
+            self._media.enrich(sparse, only_missing_name=True)
+            found = _match_item(sparse, target)
+            if found is not None:
+                return found
+
+        # Bare numeric id fallback (e.g. `o2cloud stat 1234567890` for a nested item).
+        if "/" not in path and target.isdigit():
+            for mtype in ("file", "picture", "video", "audio"):
+                hits = self._media.get_many([target], mediatype=mtype)
+                for hit in hits:
+                    if hit.id == target:
+                        return hit
+
         raise NotFoundError(
             f"no such remote item: {target!r}",
-            detail={"path": normalize_remote(path)},
+            detail={"path": norm},
         )
+
+
+def _match_item(items: list[MediaItem], target: str) -> MediaItem | None:
+    for item in items:
+        if item.name == target or item.id == target:
+            return item
+        if item.path and remote_basename(item.path) == target:
+            return item
+    return None
 
 
 __all__ = [

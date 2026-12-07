@@ -28,7 +28,7 @@ def run(
     command: str,
     fn: Callable[[O2CloudService], Any],
     *,
-    human: str | None = None,
+    human: str | Callable[[Any], str] | None = None,
 ) -> None:
     """Run ``fn(service)`` and emit a single success/error envelope."""
     service = build_service(state)
@@ -39,7 +39,8 @@ def run(
         return
     finally:
         service.close()
-    emit_ok(state, command, data, human=human)
+    rendered = human(data) if callable(human) else human
+    emit_ok(state, command, data, human=rendered)
 
 
 def run_batch(

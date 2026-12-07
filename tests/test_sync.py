@@ -2,19 +2,50 @@
 
 from __future__ import annotations
 
-import pytest
+from pathlib import Path
 
+import httpx
+import pytest
+import respx
+
+from o2cloud.config import AppConfig
 from o2cloud.errors import O2CloudError
+from o2cloud.secrets import SecretStore
+from o2cloud.service import O2CloudService
 from o2cloud.sync import (
     BaselineEntry,
     ConflictResolution,
     Manifest,
     ManifestWriter,
     SyncDirection,
+    SyncEngine,
     SyncLock,
     diff,
+    load_manifest,
+    local_signature,
     manifest_path,
 )
+
+TOKEN = "0123456789abcdef0123456789abcdef"
+SAPI = "https://cloud.o2online.es/sapi"
+UPLOAD = "https://upload.cloud.o2online.es/sapi/upload"
+
+
+def _service() -> O2CloudService:
+    store = SecretStore("default")
+    store.set("token", TOKEN)
+    return O2CloudService(AppConfig(), store)
+
+
+def _ok(data: dict) -> httpx.Response:
+    return httpx.Response(200, json={"data": data, "responsetime": 1})
+
+
+def _mock_root(children: list[dict] | None = None) -> None:
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=_ok({"folders": [{"id": 1, "name": "/", "magic": True}]})
+    )
+    respx.get(f"{SAPI}/media/folder").mock(return_value=_ok({"folders": children or []}))
 
 
 def _ops(plan) -> dict[str, str]:
@@ -129,3 +160,223 @@ def test_manifest_path_is_stable_and_pair_specific(tmp_path) -> None:
     b = manifest_path(tmp_path / "x", "/other", profile="default")
     assert a != b
     assert a == manifest_path(tmp_path / "x", "/remote", profile="default")
+
+
+def test_sync_lock_recovers_stale_pid(tmp_path: Path) -> None:
+    mpath = tmp_path / "pair.manifest.json"
+    lock = SyncLock(mpath)
+    lock.lockfile.write_text("99999999", encoding="utf-8")
+    with SyncLock(mpath):
+        assert lock.lockfile.exists()
+    assert not lock.lockfile.exists()
+
+
+@respx.mock
+def test_sync_run_upload_commits_real_id_and_etag_and_is_idempotent(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    local.mkdir()
+    file_a = local / "a.txt"
+    file_a.write_text("hello")
+
+    # Run 1: empty remote -> upload a.txt.
+    _mock_root([])
+    respx.get(f"{SAPI}/media").mock(return_value=_ok({"media": [], "more": False}))
+    respx.post(UPLOAD).mock(
+        return_value=httpx.Response(200, json={"success": True, "id": "u1", "etag": "e1"})
+    )
+    respx.post(f"{SAPI}/media").mock(return_value=_ok({"ids": [{"id": "u1", "status": "U"}]}))
+
+    svc = _service()
+    engine = SyncEngine(svc, profile="default")
+    plan1 = engine.run(local, "/", direction=SyncDirection.TWO_WAY)
+    assert _ops(plan1) == {"a.txt": "upload"}
+    assert plan1.failures == []
+
+    m = load_manifest(manifest_path(local, "/", profile="default"))
+    assert "a.txt" in m.entries
+    assert m.entries["a.txt"].remote_id == "u1"
+    assert m.entries["a.txt"].remote_sig == "etag:e1"
+    assert m.entries["a.txt"].local_sig == local_signature(file_a)
+
+    # Run 2: remote now reflects the uploaded item -> noop (no spurious re-transfer).
+    respx.get(f"{SAPI}/media").mock(
+        return_value=_ok({"media": [{"id": "u1", "mediatype": "file"}], "more": False})
+    )
+    respx.post(f"{SAPI}/media/file").mock(
+        return_value=_ok(
+            {"files": [{"id": "u1", "name": "a.txt", "size": 5, "etag": "e1", "mediatype": "file"}]}
+        )
+    )
+    plan2 = engine.run(local, "/", direction=SyncDirection.TWO_WAY)
+    svc.close()
+    assert _ops(plan2) == {"a.txt": "noop"}
+
+
+@respx.mock
+def test_sync_run_failed_upload_does_not_advance_manifest(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "a.txt").write_text("hello")
+
+    _mock_root([])
+    respx.get(f"{SAPI}/media").mock(return_value=_ok({"media": [], "more": False}))
+    respx.post(UPLOAD).mock(return_value=httpx.Response(500, text="server error"))
+
+    svc = _service()
+    plan = SyncEngine(svc, profile="default").run(local, "/", direction=SyncDirection.UP)
+    svc.close()
+
+    assert len(plan.failures) == 1
+    assert plan.failures[0].path == "a.txt"
+    m = load_manifest(manifest_path(local, "/", profile="default"))
+    assert "a.txt" not in m.entries
+
+
+@respx.mock
+def test_sync_run_download_recomputes_local_sig_and_is_idempotent(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    local.mkdir()
+
+    _mock_root([])
+    respx.get(f"{SAPI}/media").mock(
+        return_value=_ok({"media": [{"id": "r1", "mediatype": "file"}], "more": False})
+    )
+    respx.post(f"{SAPI}/media/file").mock(
+        return_value=_ok(
+            {
+                "files": [
+                    {
+                        "id": "r1",
+                        "name": "doc.txt",
+                        "size": 7,
+                        "etag": "e7",
+                        "mediatype": "file",
+                        "url": "/sapi/download/file?action=get&k=sig",
+                    }
+                ]
+            }
+        )
+    )
+    respx.get("https://cloud.o2online.es/sapi/download/file?action=get&k=sig").mock(
+        return_value=httpx.Response(200, content=b"content")
+    )
+
+    svc = _service()
+    engine = SyncEngine(svc, profile="default")
+    plan1 = engine.run(local, "/", direction=SyncDirection.TWO_WAY)
+    assert _ops(plan1) == {"doc.txt": "download"}
+    assert (local / "doc.txt").read_bytes() == b"content"
+
+    m = load_manifest(manifest_path(local, "/", profile="default"))
+    assert m.entries["doc.txt"].local_sig == local_signature(local / "doc.txt")
+    assert m.entries["doc.txt"].remote_sig == "etag:e7"
+    assert m.entries["doc.txt"].remote_id == "r1"
+
+    # Second run must be noop.
+    plan2 = engine.run(local, "/", direction=SyncDirection.TWO_WAY)
+    svc.close()
+    assert _ops(plan2) == {"doc.txt": "noop"}
+
+
+@respx.mock
+def test_sync_run_failed_download_does_not_advance_manifest(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    local.mkdir()
+
+    _mock_root([])
+    respx.get(f"{SAPI}/media").mock(
+        return_value=_ok({"media": [{"id": "r1", "mediatype": "file"}], "more": False})
+    )
+    respx.post(f"{SAPI}/media/file").mock(
+        return_value=_ok(
+            {
+                "files": [
+                    {
+                        "id": "r1",
+                        "name": "doc.txt",
+                        "size": 7,
+                        "etag": "e7",
+                        "mediatype": "file",
+                        "url": "/sapi/download/file?action=get&k=sig",
+                    }
+                ]
+            }
+        )
+    )
+    respx.get("https://cloud.o2online.es/sapi/download/file?action=get&k=sig").mock(
+        return_value=httpx.Response(404, text="missing")
+    )
+
+    svc = _service()
+    plan = SyncEngine(svc, profile="default").run(local, "/", direction=SyncDirection.DOWN)
+    svc.close()
+
+    assert len(plan.failures) == 1
+    assert not (local / "doc.txt").exists()
+    m = load_manifest(manifest_path(local, "/", profile="default"))
+    assert "doc.txt" not in m.entries
+
+
+@respx.mock
+def test_sync_run_creates_missing_remote_subdir_on_upload(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    (local / "sub").mkdir(parents=True)
+    (local / "sub" / "nested.txt").write_text("hi")
+
+    folders_created: list[str] = []
+
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=_ok({"folders": [{"id": 1, "name": "/", "magic": True}]})
+    )
+
+    def _list_handler(request: httpx.Request) -> httpx.Response:
+        parent = request.url.params.get("parentid")
+        if parent == "1" and folders_created:
+            return _ok({"folders": [{"id": 42, "name": "sub", "parentid": 1}]})
+        return _ok({"folders": []})
+
+    def _save_handler(request: httpx.Request) -> httpx.Response:
+        folders_created.append("sub")
+        return _ok({"folder": {"id": 42, "name": "sub"}, "success": "ok"})
+
+    respx.get(f"{SAPI}/media/folder").mock(side_effect=_list_handler)
+    respx.post(f"{SAPI}/media/folder").mock(side_effect=_save_handler)
+    respx.get(f"{SAPI}/media").mock(return_value=_ok({"media": [], "more": False}))
+    respx.post(UPLOAD).mock(
+        return_value=httpx.Response(200, json={"success": True, "id": "n1", "etag": "en1"})
+    )
+    respx.post(f"{SAPI}/media").mock(return_value=_ok({"ids": [{"id": "n1", "status": "U"}]}))
+
+    svc = _service()
+    plan = SyncEngine(svc, profile="default").run(local, "/", direction=SyncDirection.UP)
+    svc.close()
+
+    assert _ops(plan) == {"sub/nested.txt": "upload"}
+    assert folders_created == ["sub"]
+    m = load_manifest(manifest_path(local, "/", profile="default"))
+    assert m.entries["sub/nested.txt"].remote_id == "n1"
+
+
+@respx.mock
+def test_sync_run_coalesces_identical_file_into_manifest(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "same.txt").write_text("12345")
+
+    _mock_root([])
+    respx.get(f"{SAPI}/media").mock(
+        return_value=_ok({"media": [{"id": "s1", "mediatype": "file"}], "more": False})
+    )
+    respx.post(f"{SAPI}/media/file").mock(
+        return_value=_ok(
+            {"files": [{"id": "s1", "name": "same.txt", "size": 5, "mediatype": "file"}]}
+        )
+    )
+
+    svc = _service()
+    plan = SyncEngine(svc, profile="default").run(local, "/", direction=SyncDirection.TWO_WAY)
+    svc.close()
+
+    assert _ops(plan) == {"same.txt": "noop"}
+    m = load_manifest(manifest_path(local, "/", profile="default"))
+    assert m.entries["same.txt"].remote_id == "s1"

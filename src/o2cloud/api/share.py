@@ -1,13 +1,14 @@
-"""SAPI share resource — media-set (album) links.
+"""SAPI share resource — media-set links & shared folder links.
 
-The memo confirms the ``media/set`` action map (``save|get|delete|
-list-media-sets``) and ``GET /sapi/media/set?action=list-media-sets`` →
-``data.links[]``, but the exact public-share-link create/revoke request+response
-shapes are **not** captured (memo § Albums / shares). Implemented best-effort:
+Confirmed live (folder links) & against the O2 Cloud web portal bundle (media sets):
 
-* ``list``   — ``GET /sapi/media/set?action=list-media-sets`` (confirmed shape).
-* ``create`` — ``POST /sapi/media/set?action=save`` (best-known; TODO live-capture).
-* ``revoke`` — ``POST /sapi/media/set?action=delete`` (best-known; TODO live-capture).
+* list media links  — ``GET  /sapi/media/set?action=list-media-sets`` → ``data.links[]``
+* list folder links — ``POST /sapi/link?action=get`` ``{data:{}}`` → ``data.links[]``
+* create media link — ``POST /sapi/media/set?action=save`` ``{data:{set:{items:[id],description}}}``
+                      (+ optional ``POST /sapi/media/set?action=update`` for expiration)
+* create folder link— ``POST /sapi/link/folder?action=save`` ``{data:{folderid}}``
+* revoke media link — ``POST /sapi/media/set?action=delete`` ``{data:{ids:[id]}}``
+* revoke folder link— ``POST /sapi/link?action=delete`` ``{data:{ids:[id]}}``
 """
 
 from __future__ import annotations
@@ -18,46 +19,108 @@ from .client import SapiClient
 from .models import ShareLink
 
 
+def _maybe_int(value: str) -> int | str:
+    return int(value) if value.isdigit() else value
+
+
 class ShareApi:
-    """Share-link operations over the ``media/set`` resource (best-effort)."""
+    """Share-link operations over ``media/set`` (media) and ``link`` (folders)."""
 
     def __init__(self, client: SapiClient) -> None:
         self._client = client
 
     def list(self) -> list[ShareLink]:
-        """``GET /sapi/media/set?action=list-media-sets`` → ``data.links[]``."""
-        data = self._client.get("/media/set", params={"action": "list-media-sets"})
-        raw = data.get("links", []) if isinstance(data, dict) else []
-        return [_to_share_link(link) for link in raw]
+        """List active media-set links and shared-folder links."""
+        out: list[ShareLink] = []
+        media_data = self._client.get("/media/set", params={"action": "list-media-sets"})
+        for link in media_data.get("links", []) if isinstance(media_data, dict) else []:
+            if isinstance(link, dict):
+                out.append(_to_share_link(link, kind="media"))
 
-    def create(self, item_id: str, *, expires_at: str | None = None) -> ShareLink:
-        """Create a share/media-set for an item.
+        folder_data = self._client.post("/link", params={"action": "get"}, json_body={"data": {}})
+        for link in folder_data.get("links", []) if isinstance(folder_data, dict) else []:
+            if isinstance(link, dict):
+                out.append(_to_share_link(link, kind="folder"))
+        return out
 
-        TODO(live-capture): the exact ``media/set?action=save`` body for a
-        single-item public share is unconfirmed; this best-known shape sends the
-        item id and an optional expiry.
-        """
-        payload: dict[str, Any] = {"items": [item_id]}
-        if expires_at is not None:
-            payload["expires"] = expires_at
-        data = self._client.post(
-            "/media/set", params={"action": "save"}, json_body={"data": payload}
+    def create(
+        self,
+        item_id: str,
+        *,
+        expires_at: str | None = None,
+        description: str = "",
+        is_folder: bool = False,
+    ) -> ShareLink:
+        """Create a share link for a media item or folder."""
+        if is_folder:
+            payload: dict[str, Any] = {"folderid": _maybe_int(item_id)}
+            if expires_at is not None:
+                payload["expiration_date"] = expires_at
+            data = self._client.post(
+                "/link/folder",
+                params={"action": "save"},
+                json_body={"data": payload},
+            )
+            return _to_share_link(
+                data if isinstance(data, dict) else {},
+                kind="folder",
+                fallback_folder=item_id,
+            )
+
+        body: dict[str, Any] = {
+            "data": {
+                "set": {
+                    "items": [_maybe_int(item_id)],
+                    "description": description,
+                }
+            }
+        }
+        data = self._client.post("/media/set", params={"action": "save"}, json_body=body)
+        link = _to_share_link(
+            data if isinstance(data, dict) else {},
+            kind="media",
+            fallback_item=item_id,
         )
-        return _to_share_link(data if isinstance(data, dict) else {}, fallback_item=item_id)
+        if expires_at is not None and link.id:
+            self._client.post(
+                "/media/set",
+                params={"action": "update"},
+                json_body={
+                    "data": {
+                        "set": {
+                            "id": _maybe_int(link.id),
+                            "expiration_date": expires_at,
+                        }
+                    }
+                },
+            )
+        return link
 
-    def revoke(self, share_id: str) -> None:
-        """Delete a share/media-set. ``POST /sapi/media/set?action=delete``."""
+    def revoke(self, share_id: str, *, is_folder: bool = False) -> None:
+        """Revoke a media-set link (``media/set``) or folder link (``link``)."""
+        endpoint = "/link" if is_folder else "/media/set"
         self._client.post(
-            "/media/set",
+            endpoint,
             params={"action": "delete"},
-            json_body={"data": {"ids": [share_id]}},
+            json_body={"data": {"ids": [_maybe_int(share_id)]}},
         )
 
 
-def _to_share_link(raw: dict[str, Any], *, fallback_item: str | None = None) -> ShareLink:
+def _to_share_link(
+    raw: dict[str, Any],
+    *,
+    kind: str = "media",
+    fallback_item: str | None = None,
+    fallback_folder: str | None = None,
+) -> ShareLink:
+    folder_val = raw.get("folderid", fallback_folder)
+    item_val = raw.get("item_id", fallback_item)
     return ShareLink(
         id=str(raw.get("id", raw.get("setid", ""))),
-        item_id=str(raw["item_id"]) if raw.get("item_id") is not None else fallback_item,
+        kind="folder" if kind == "folder" else "media",
+        name=raw.get("name") or raw.get("foldername"),
+        item_id=str(item_val) if item_val is not None else None,
+        folder_id=str(folder_val) if folder_val is not None else None,
         url=raw.get("url") or raw.get("link"),
     )
 

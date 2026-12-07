@@ -1,4 +1,4 @@
-"""``config get`` / ``config set`` — the one fully-implemented command group.
+"""``config get`` / ``config set`` — local non-secret configuration commands.
 
 Reads/writes non-secret configuration via :mod:`o2cloud.config`. Secrets are never
 handled here.

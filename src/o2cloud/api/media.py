@@ -1,32 +1,52 @@
-"""SAPI media/files resource — list/detail/upload/download/delete/copy.
+"""SAPI media/files resource — list/detail/upload/update/delete/copy/count.
 
-Endpoints (memo § Read endpoints / Mutations):
+Confirmed live & against the O2 Cloud web portal bundle:
 
-* list     — ``GET /sapi/media?action=get&limit=N`` → ``data{media[], more}``
-* detail   — ``POST /sapi/media/file?action=get {data:{files:[{id}]}}``  (best-known)
-* upload   — ``POST {UPLOAD_HOST}?action=save`` (multipart) then poll
+* list     — ``GET /sapi/media?action=get&limit=N&offset=M&folderid=<id>``
+             → sparse ``{media[], more}``
+* detail   — ``POST /sapi/media/<type>?action=get {data:{ids:[id,…]}}`` → ``data.<plural>[]``
+* count    — ``GET /sapi/media/<type>?action=count`` → ``{count: N}``
+* upload   — ``POST {UPLOAD_HOST}/sapi/upload?action=save`` (multipart, ``folderid``) then
              ``POST /sapi/media?action=get-validation-status {data:{ids:[{id}]}}``
-* delete   — ``POST /sapi/media/file?action=delete`` (soft: ``softdelete``)
-* copy     — ``POST /sapi/media/file?action=copy`` (server-side)
-* export   — ``action=export`` on ``/sapi/media/{file,picture,video}`` → signed link
+* metadata — ``POST /sapi/upload/<type>?action=save-metadata`` (rename / move ``folderid``)
+* softdel  — ``POST /sapi/media/<type>?action=delete&softdelete=true {data:{<plural>:[id]}}``
+* delete   — ``POST /sapi/media?action=delete {data:{ids:[id]}}`` (permanent)
+* copy     — ``POST /sapi/media/file?action=copy {data:{id, parentid, name?}}``
 """
 
 from __future__ import annotations
 
+import builtins
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from ..errors import O2CloudError
+from ..logging import get_logger
 from .client import SapiClient
 from .models import MediaItem, MediaListing, UploadResult, ValidationEntry
 
-# Media-type → per-type SAPI sub-resource for detail/export calls.
+_log = get_logger()
+
+# Media-type → per-type SAPI sub-resource and plural response/payload key.
 _TYPE_RESOURCE = {
     "file": "file",
     "picture": "picture",
     "video": "video",
     "audio": "audio",
 }
+
+_TYPE_PLURAL = {
+    "file": "files",
+    "picture": "pictures",
+    "video": "videos",
+    "audio": "audios",
+}
+
+
+def _maybe_int(value: str) -> int | str:
+    return int(value) if value.isdigit() else value
 
 
 class MediaApi:
@@ -36,56 +56,147 @@ class MediaApi:
         self._client = client
 
     # --- reads ------------------------------------------------------------
-    def list(self, *, limit: int = 100, folder_id: str | None = None) -> MediaListing:
+    def list(
+        self,
+        *,
+        limit: int = 100,
+        folder_id: str | None = None,
+        offset: int | None = None,
+    ) -> MediaListing:
         """``GET /sapi/media?action=get&limit=N`` → sparse ``{media[], more}``.
 
-        ``folder_id`` is forwarded when given; the base listing is account-wide
-        and sparse (per-item detail requires :meth:`get`).
+        Confirmed live: ``folderid`` filters to a single folder and ``offset``
+        paginates when ``more`` is ``True``.
         """
         params: dict[str, Any] = {"action": "get", "limit": limit}
         if folder_id is not None:
-            params["folder"] = folder_id
+            params["folderid"] = folder_id
+        if offset is not None and offset > 0:
+            params["offset"] = offset
         data = self._client.get("/media", params=params)
         return MediaListing.model_validate(data)
 
-    def get(self, item_id: str, *, mediatype: str = "file") -> MediaItem:
-        """Fetch a single item's full metadata (CONFIRMED live 2026-07-22).
+    def list_all(
+        self,
+        *,
+        page_size: int = 100,
+        folder_id: str | None = None,
+        max_pages: int = 1000,
+    ) -> builtins.list[MediaItem]:
+        """Paginate through :meth:`list` while ``more`` is ``True``.
 
-        ``POST /sapi/media/file?action=get {data:{files:[{id}]}}`` →
-        ``data.files[0]`` with ``{id, url, name, size, etag, mediatype,
-        creationdate, modificationdate, uploaded, status, softdeleted}``. The
-        ``url`` field is the direct download link (see :meth:`SapiClient.download_url`).
-        (``POST /sapi/media?action=get {data:{ids:[{id}]}}`` returns ``MED-1000`` — not this.)
+        Includes a repeat-page guard: if the server repeats only already-seen item
+        ids (or returns an empty page), iteration stops cleanly.
+        """
+        collected: builtins.list[MediaItem] = []
+        seen_ids: set[str] = set()
+        offset = 0
+        for _ in range(max_pages):
+            listing = self.list(
+                limit=page_size,
+                folder_id=folder_id,
+                offset=offset if offset > 0 else None,
+            )
+            if not listing.media:
+                break
+            added = 0
+            for item in listing.media:
+                if item.id and item.id in seen_ids:
+                    continue
+                if item.id:
+                    seen_ids.add(item.id)
+                collected.append(item)
+                added += 1
+            if not listing.more or added == 0:
+                break
+            offset += len(listing.media)
+        return collected
+
+    def count(self, *, mediatype: str = "file") -> int:
+        """Confirmed live: ``GET /sapi/media/<type>?action=count`` → integer count."""
+        resource = _TYPE_RESOURCE.get(mediatype, "file")
+        data = self._client.get(f"/media/{resource}", params={"action": "count"})
+        return int(data.get("count", 0)) if isinstance(data, dict) else 0
+
+    def get(self, item_id: str, *, mediatype: str = "file") -> MediaItem:
+        """Fetch a single item's full metadata (confirmed live across all 4 types).
+
+        ``POST /sapi/media/<type>?action=get {data:{ids:[id]}}`` →
+        ``data.<plural>[0]`` with ``{id, url, name, size, etag, mediatype, folder,
+        creationdate, modificationdate, uploaded, status, softdeleted}``.
         """
         resource = _TYPE_RESOURCE.get(mediatype, "file")
+        plural = _TYPE_PLURAL.get(resource, "files")
         data = self._client.post(
             f"/media/{resource}",
             params={"action": "get"},
-            json_body={"data": {"files": [{"id": item_id}]}},
+            json_body={"data": {"ids": [item_id]}},
         )
-        # The detail endpoint may wrap the item in a list/keyed object; normalise.
-        item = _first_item(data, item_id)
+        item = _first_item(data, item_id, preferred_key=plural)
         return MediaItem.model_validate(item)
 
-    def get_many(self, item_ids: Sequence[str], *, mediatype: str = "file") -> Sequence[MediaItem]:
+    def get_many(
+        self,
+        item_ids: Sequence[str],
+        *,
+        mediatype: str = "file",
+        chunk_size: int = 50,
+    ) -> Sequence[MediaItem]:
         """Batch-fetch full metadata for several items of the **same** mediatype.
 
-        Extends the confirmed single-id detail call
-        (``POST /sapi/media/<type>?action=get {data:{files:[{id},…]}}``) to N ids in
-        one round-trip — used by ``ls`` to resolve names without one call per file.
-        The server may return fewer items than requested; callers merge by id.
+        Confirmed live: ``POST /sapi/media/<type>?action=get {data:{ids:[id,…]}}``
+        returns items under ``data.<plural>`` (``files`` / ``pictures`` / ``videos``
+        / ``audios``). Requests are chunked to avoid oversized payloads.
         """
         ids = [i for i in item_ids if i]
         if not ids:
             return []
         resource = _TYPE_RESOURCE.get(mediatype, "file")
-        data = self._client.post(
-            f"/media/{resource}",
-            params={"action": "get"},
-            json_body={"data": {"files": [{"id": i} for i in ids]}},
-        )
-        raw = data.get("files") if isinstance(data, dict) else None
-        return [MediaItem.model_validate(x) for x in (raw or [])]
+        plural = _TYPE_PLURAL.get(resource, "files")
+        out: builtins.list[MediaItem] = []
+        for idx in range(0, len(ids), chunk_size):
+            batch = ids[idx : idx + chunk_size]
+            data = self._client.post(
+                f"/media/{resource}",
+                params={"action": "get"},
+                json_body={"data": {"ids": batch}},
+            )
+            raw = _extract_list(data, preferred_key=plural)
+            out.extend(MediaItem.model_validate(x) for x in raw)
+        return out
+
+    def enrich(self, items: Sequence[MediaItem], *, only_missing_name: bool = False) -> None:
+        """Populate ``name``/``size``/``url``/``etag``/``folder_id`` on sparse items.
+
+        Groups items by ``mediatype``, runs batch :meth:`get_many` per type, and
+        merges returned fields by id. Best-effort: any per-group :class:`O2CloudError`
+        leaves those items sparse rather than aborting the caller.
+        """
+        groups: dict[str, builtins.list[str]] = {}
+        for it in items:
+            if only_missing_name and it.name:
+                continue
+            if it.mediatype and it.mediatype != "folder" and it.id:
+                groups.setdefault(it.mediatype, []).append(it.id)
+        enriched: dict[str, MediaItem] = {}
+        for mtype, ids in groups.items():
+            try:
+                for det in self.get_many(ids, mediatype=mtype):
+                    if det.id:
+                        enriched[det.id] = det
+            except O2CloudError as exc:
+                _log.debug("enrich: skipping mediatype=%s due to %s", mtype, exc.code)
+                continue
+        for it in items:
+            d = enriched.get(it.id)
+            if d is None:
+                continue
+            it.name = d.name or it.name
+            it.size = d.size if d.size is not None else it.size
+            it.url = d.url or it.url
+            it.etag = d.etag or it.etag
+            it.contenttype = d.contenttype or it.contenttype
+            it.folder_id = d.folder_id or it.folder_id
 
     # --- upload choreography ---------------------------------------------
     def upload(
@@ -97,20 +208,18 @@ class MediaApi:
     ) -> UploadResult:
         """Upload a file, then confirm it via the validation-status poll.
 
-        1. ``POST {UPLOAD_HOST}?action=save`` (multipart) → ``{success,id,etag,…}``.
-        2. ``POST /sapi/media?action=get-validation-status`` to confirm the new
-           id passed virus/processing checks.
+        1. ``POST {UPLOAD_HOST}/sapi/upload?action=save`` (multipart, ``folderid``)
+           → ``{success, id, etag, status, type}``.
+        2. ``POST /sapi/media?action=get-validation-status`` to confirm the new id.
         """
         extra: dict[str, Any] = {}
         if folder_id is not None:
-            extra["folder"] = folder_id
+            extra["folderid"] = _maybe_int(folder_id)
         raw = self._client.upload_save(
             source, remote_name=remote_name, extra_metadata=extra or None
         )
         result = UploadResult.model_validate(raw)
         if result.id:
-            # Best-effort post-upload confirmation; a non-fatal poll error does
-            # not undo the stored bytes, so it is surfaced by the caller instead.
             self.validation_status([result.id])
         return result
 
@@ -124,87 +233,122 @@ class MediaApi:
         return [ValidationEntry.model_validate(e) for e in entries]
 
     # --- mutations --------------------------------------------------------
-    def delete(self, item_id: str, *, permanent: bool = False, mediatype: str = "file") -> None:
-        """Delete a media item (soft by default → trash; ``permanent`` = hard).
+    def update_metadata(
+        self,
+        item_id: str,
+        *,
+        mediatype: str = "file",
+        name: str | None = None,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Update item metadata (rename and/or move folder).
 
-        ``POST /sapi/media/file?action=delete`` (or ``softdelete``) with
-        ``{data:{files:[id]}}``.
+        Confirmed from web portal bundle: ``POST /sapi/upload/<type>?action=save-metadata``
+        with form-encoded ``data=<json {"data": {"id": ..., "name"?: ..., "folderid"?: ...}}>``.
         """
         resource = _TYPE_RESOURCE.get(mediatype, "file")
-        action = "delete" if permanent else "softdelete"
+        inner: dict[str, Any] = {"id": item_id}
+        if name is not None:
+            inner["name"] = name
+        if folder_id is not None:
+            inner["folderid"] = _maybe_int(folder_id)
+        payload = json.dumps({"data": inner}, ensure_ascii=False)
+        return self._client.post(
+            f"/upload/{resource}",
+            params={"action": "save-metadata"},
+            form_data={"data": payload},
+        )
+
+    def delete(self, item_id: str, *, permanent: bool = False, mediatype: str = "file") -> None:
+        """Delete a media item (soft-delete to trash by default; ``permanent`` = hard).
+
+        Confirmed from web portal bundle:
+        * soft-delete: ``POST /sapi/media/<type>?action=delete&softdelete=true``
+          with ``{data:{<plural>:[id]}}``.
+        * hard-delete: ``POST /sapi/media?action=delete`` with ``{data:{ids:[id]}}``.
+        """
+        if permanent:
+            self._client.post(
+                "/media",
+                params={"action": "delete"},
+                json_body={"data": {"ids": [item_id]}},
+            )
+            return
+        resource = _TYPE_RESOURCE.get(mediatype, "file")
+        plural = _TYPE_PLURAL.get(resource, "files")
         self._client.post(
             f"/media/{resource}",
-            params={"action": action},
-            json_body={"data": {"files": [item_id]}},
+            params={"action": "delete", "softdelete": "true"},
+            json_body={"data": {plural: [item_id]}},
         )
 
-    def copy(self, item_id: str, *, folder_id: str | None = None) -> MediaItem:
+    def copy(
+        self,
+        item_id: str,
+        *,
+        folder_id: str | None = None,
+        name: str | None = None,
+    ) -> MediaItem:
         """Server-side copy. ``POST /sapi/media/file?action=copy``.
 
-        No download+reupload needed (memo). Returns the new item metadata.
+        Confirmed from web portal bundle: ``{data:{id, parentid, name?}}``.
         """
-        body: dict[str, Any] = {"data": {"files": [item_id]}}
+        inner: dict[str, Any] = {"id": item_id}
         if folder_id is not None:
-            body["data"]["folder"] = folder_id
-        data = self._client.post("/media/file", params={"action": "copy"}, json_body=body)
-        item = _first_item(data, item_id)
+            inner["parentid"] = _maybe_int(folder_id)
+        if name is not None:
+            inner["name"] = name
+        data = self._client.post(
+            "/media/file", params={"action": "copy"}, json_body={"data": inner}
+        )
+        item = _first_item(data, item_id, preferred_key="files")
         return MediaItem.model_validate(item)
 
-    # --- download link ----------------------------------------------------
-    def export_link(self, item_id: str, *, mediatype: str = "file") -> str:
-        """Return a signed download link for an item (``action=export``).
-
-        TODO(live-capture): the exact ``export`` request/response params are
-        unconfirmed (a guessed ``?id=`` returned the SPA shell). The best-known
-        shape is a POST with ``{data:{files:[{id}]}}`` returning a link under a
-        ``link``/``url``/``getlink`` key; adjust once one live capture lands.
-        """
-        resource = _TYPE_RESOURCE.get(mediatype, "file")
-        data = self._client.post(
-            f"/media/{resource}",
-            params={"action": "export"},
-            json_body={"data": {"files": [{"id": item_id}]}},
-        )
-        for key in ("link", "url", "getlink", "exportlink"):
-            value = data.get(key) if isinstance(data, dict) else None
-            if isinstance(value, str) and value:
-                return value
-        item = _first_item(data, item_id)
-        for key in ("link", "url", "getlink"):
-            value = item.get(key)
-            if isinstance(value, str) and value:
-                return value
-        from ..errors import ServerError
-
-        raise ServerError(
-            "no download link in export response",
-            detail={"item_id": item_id, "keys": list(data) if isinstance(data, dict) else []},
-        )
-
     # --- search (client-side fallback) -----------------------------------
-    def search(self, query: str, *, limit: int = 500) -> Sequence[MediaItem]:
-        """Client-side search fallback (memo: no server search endpoint yet).
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 500,
+        folder_id: str | None = None,
+    ) -> Sequence[MediaItem]:
+        """Client-side search (confirmed: the web portal has no server search endpoint).
 
-        Filters a media listing by a case-insensitive substring over the item
-        name/id. This is the documented fallback rule, not a server call.
+        Enriches sparse media items (those without ``name``) via batch detail so
+        substring searches work against real sparse SAPI listings, then filters
+        case-insensitively over ``name``, ``id``, and ``path``.
         """
         needle = query.casefold()
-        listing = self.list(limit=limit)
-        out: list[MediaItem] = []
-        for item in listing.media:
+        items = self.list_all(page_size=limit, folder_id=folder_id)
+        self.enrich(items, only_missing_name=True)
+        out: builtins.list[MediaItem] = []
+        for item in items:
             haystacks = [item.name or "", item.id, item.path or ""]
             if any(needle in h.casefold() for h in haystacks):
                 out.append(item)
         return out
 
 
-def _first_item(data: Any, item_id: str) -> dict[str, Any]:
-    """Best-effort extraction of a single item dict from a detail/copy response."""
+def _extract_list(data: Any, *, preferred_key: str) -> builtins.list[dict[str, Any]]:
+    if not isinstance(data, dict):
+        return []
+    for key in (preferred_key, "files", "pictures", "videos", "audios", "media", "items"):
+        seq = data.get(key)
+        if isinstance(seq, list):
+            return [x for x in seq if isinstance(x, dict)]
+    return []
+
+
+def _first_item(data: Any, item_id: str, *, preferred_key: str = "files") -> dict[str, Any]:
+    """Extract a single item dict from a detail/copy response."""
     if isinstance(data, dict):
-        for key in ("files", "media", "items"):
+        for key in (preferred_key, "files", "pictures", "videos", "audios", "media", "items"):
             seq = data.get(key)
             if isinstance(seq, list) and seq and isinstance(seq[0], dict):
                 return seq[0]
+        file_obj = data.get("file")
+        if isinstance(file_obj, dict):
+            return file_obj
         if "id" in data:
             return data
     return {"id": item_id}

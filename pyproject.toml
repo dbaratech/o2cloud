@@ -46,8 +46,10 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/o2cloud/o2cloud"
-Documentation = "https://github.com/o2cloud/o2cloud#readme"
+Homepage = "https://github.com/dbaratech/o2cloud"
+Repository = "https://github.com/dbaratech/o2cloud"
+Documentation = "https://github.com/dbaratech/o2cloud#readme"
+Issues = "https://github.com/dbaratech/o2cloud/issues"
 
 [project.scripts]
 o2cloud = "o2cloud.cli:app"

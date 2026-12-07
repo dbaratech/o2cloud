@@ -1,9 +1,9 @@
 """``login`` / ``logout`` / ``whoami`` — authentication commands.
 
-``login`` supports the robust manual paths (``--import-token`` / ``--import-cookie``
-accept a ``validationKey`` captured from a browser) and a best-effort
-browser-assisted OIDC path (which, because it is SMS-gated, surfaces the authorize
-URL and directs the user to the import path — see :mod:`o2cloud.auth.oidc`).
+``login`` opens a real browser via Playwright (default, optional ``browser`` extra) so the
+user completes Mi O2 OIDC + SMS OTP and the CLI harvests the session cookies (including the
+httpOnly ``JSESSIONID``). Manual fallback: ``--import-cookie`` (full browser ``Cookie``
+header) or ``--import-token`` (kept for testing/compatibility). See :mod:`o2cloud.auth.oidc`.
 """
 
 from __future__ import annotations

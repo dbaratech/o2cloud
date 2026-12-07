@@ -4,7 +4,8 @@
 
 Audience: contributors. This document captures the big picture that spans multiple files — the
 layering, the authentication model, and the reverse-engineered SAPI contract. Field-level detail
-lives in the code; the observed API lives in [`api-reference.md`](api-reference.md).
+lives in the code; the observed API lives in [`api-reference.md`](api-reference.md); the current
+capability matrix and prioritized backlog live in [`roadmap.md`](roadmap.md).
 
 ## 2. Overview
 
@@ -32,7 +33,7 @@ src/o2cloud/
   service.py             use-case orchestration (list/upload/download/sync, conflict policy)
   sync.py, paths.py      three-way sync engine; remote-path <-> folder-id resolution
   api/                   SAPI client + typed models
-    client.py            httpx transport: auth, envelope parsing, retry, error mapping, upload/download
+    client.py            httpx transport: auth, rate limiter, envelope parsing, retry, error mapping, streaming download/upload
     auth.py quota.py media.py folders.py trash.py share.py   resource wrappers
     models.py            pydantic models (extra="allow" — tolerant to sparse or richer real responses)
   auth/
@@ -40,7 +41,7 @@ src/o2cloud/
     browser.py           Playwright browser-assisted login (optional; harvests httpOnly JSESSIONID)
   config.py secrets.py session.py logging.py errors.py output.py state.py   infrastructure
 tests/                   unit tests (mocked SAPI via respx; fake browser) — no live network in CI
-docs/                    architecture, API reference, APK analysis, agent usage, and testing guides
+docs/                    architecture, roadmap, API reference, APK analysis, agent usage, and testing guides
 ```
 
 ## 5. Core architecture principles

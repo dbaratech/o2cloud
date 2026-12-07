@@ -15,21 +15,22 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 _Provisional = ConfigDict(extra="allow", populate_by_name=True)
 
 
 class _IdCoercingModel(BaseModel):
-    """Base that coerces a numeric SAPI ``id`` to ``str`` for uniform handling.
+    """Base that coerces numeric SAPI ids to ``str`` for uniform handling.
 
-    Folder ids arrive as JSON numbers while media ids arrive as strings; coercing
-    to ``str`` lets both flow through the same path/id machinery.
+    Folder ids, parent ids, and media folder references arrive as JSON numbers
+    while media ids arrive as strings; coercing to ``str`` lets them all flow
+    through the same path/id machinery.
     """
 
     model_config = _Provisional
 
-    @field_validator("id", mode="before", check_fields=False)
+    @field_validator("id", "parent_id", "folder_id", mode="before", check_fields=False)
     @classmethod
     def _coerce_id(cls, value: object) -> object:
         if isinstance(value, (int, float)):
@@ -146,7 +147,9 @@ class Folder(_IdCoercingModel):
     offline: bool = False
     creationdate: int | str | None = None  # epoch-ms or formatted "YYYYMMDDThhmmssZ"
     date: int | None = None  # epoch-ms
-    parent_id: str | None = None
+    parent_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("parentid", "parent_id")
+    )
     path: str | None = None
 
 
@@ -168,8 +171,10 @@ class MediaItem(_IdCoercingModel):
     name: str | None = None
     size: int | None = None
     contenttype: str | None = None
-    folder_id: str | None = None
-    url: str | None = None  # direct download link (append ?validationkey=)
+    folder_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("folder", "folder_id")
+    )
+    url: str | None = None  # direct download link (host-relative signed path)
     path: str | None = None
     etag: str | None = None  # remote validator for resumable download
 
@@ -223,23 +228,25 @@ class ValidationEntry(BaseModel):
     status: str | None = None
 
 
-class ShareLink(BaseModel):
-    """A share link / media-set link (best-effort; may be a documented gap)."""
-
-    model_config = _Provisional
+class ShareLink(_IdCoercingModel):
+    """A share link — media set (``media/set``) or shared folder (``link``)."""
 
     id: str
+    kind: Literal["media", "folder"] = "media"
+    name: str | None = None
     item_id: str | None = None
+    folder_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("folderid", "folder_id")
+    )
     url: str | None = None
     expires_at: datetime | None = None
 
 
-class TrashItem(BaseModel):
-    """A soft-deleted (trashed) media item."""
-
-    model_config = _Provisional
+class TrashItem(_IdCoercingModel):
+    """A soft-deleted (trashed) media item or folder from ``/media/trash?action=get``."""
 
     id: str
+    kind: Literal["media", "folder"] = "media"
     name: str | None = None
     mediatype: str | None = None
     original_path: str | None = None
@@ -261,7 +268,7 @@ class UploadSession(BaseModel):
 
 
 class SyncAction(BaseModel):
-    """One planned action in a sync run."""
+    """One planned or executed action in a sync run."""
 
     model_config = _Provisional
 
@@ -271,6 +278,7 @@ class SyncAction(BaseModel):
         "delete_local",
         "delete_remote",
         "conflict",
+        "failed",
         "noop",
     ]
     path: str
@@ -294,10 +302,15 @@ class SyncPlan(BaseModel):
     def conflicts(self) -> list[SyncAction]:
         return [a for a in self.actions if a.op == "conflict"]
 
+    @property
+    def failures(self) -> list[SyncAction]:
+        return [a for a in self.actions if a.op == "failed"]
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "actions": [a.to_dict() for a in self.actions],
             "conflicts": len(self.conflicts),
+            "failures": len(self.failures),
         }
 
 

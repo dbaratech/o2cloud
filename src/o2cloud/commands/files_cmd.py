@@ -115,7 +115,7 @@ def upload(
     dest = to if to is not None else state.config.default_remote_root
 
     def _op(svc: O2CloudService) -> list[BatchItem]:
-        return svc.upload(sources, dest, policy=policy)
+        return svc.upload(sources, dest, policy=policy, recursive=recursive)
 
     run_batch(state, "upload", _op)
 
@@ -192,10 +192,19 @@ def mv(
     policy = _conflict_policy(state, "mv", force=force, skip=skip, rename=rename)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
-        svc.move(src, dst, policy=policy)
-        return {"moved": src, "to": dst}
+        status = svc.move(src, dst, policy=policy)
+        return {"moved": src, "to": dst, "status": status}
 
-    run(state, "mv", _op, human=f"moved {src} → {dst}")
+    run(
+        state,
+        "mv",
+        _op,
+        human=lambda d: (
+            f"skipped {src} → {dst} (--skip)"
+            if d.get("status") == "skipped"
+            else f"moved {src} → {dst}"
+        ),
+    )
 
 
 def cp(
@@ -215,10 +224,19 @@ def cp(
     policy = _conflict_policy(state, "cp", force=force, skip=skip, rename=rename)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
-        svc.copy(src, dst, policy=policy)
-        return {"copied": src, "to": dst}
+        status = svc.copy(src, dst, policy=policy)
+        return {"copied": src, "to": dst, "status": status}
 
-    run(state, "cp", _op, human=f"copied {src} → {dst}")
+    run(
+        state,
+        "cp",
+        _op,
+        human=lambda d: (
+            f"skipped {src} → {dst} (--skip)"
+            if d.get("status") == "skipped"
+            else f"copied {src} → {dst}"
+        ),
+    )
 
 
 def rm(
