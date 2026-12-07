@@ -24,6 +24,7 @@ from typing import Any
 
 from ..errors import O2CloudError
 from ..logging import get_logger
+from ..progress import ProgressCallback
 from .client import SapiClient
 from .models import MediaItem, MediaListing, UploadResult, ValidationEntry
 
@@ -205,6 +206,7 @@ class MediaApi:
         *,
         remote_name: str | None = None,
         folder_id: str | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> UploadResult:
         """Upload a file, then confirm it via the validation-status poll.
 
@@ -216,7 +218,10 @@ class MediaApi:
         if folder_id is not None:
             extra["folderid"] = _maybe_int(folder_id)
         raw = self._client.upload_save(
-            source, remote_name=remote_name, extra_metadata=extra or None
+            source,
+            remote_name=remote_name,
+            extra_metadata=extra or None,
+            on_progress=on_progress,
         )
         result = UploadResult.model_validate(raw)
         if result.id:

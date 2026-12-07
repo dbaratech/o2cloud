@@ -128,7 +128,7 @@ command never prompts. Global options are accepted before **or** after the comma
 | `ls [remote]` / `tree [remote]` | list a folder / recursive listing (`--no-detail` for id-only) |
 | `stat <remote>` | file/folder metadata |
 | `upload <local...> [--to <remote>]` | upload files/dirs; `--to` required when >1 source; `--recursive`, `--force/--skip/--rename` |
-| `download <remote...> [--to <local>]` | download; `--to` required when >1 source; `--force/--skip/--rename` |
+| `download <remote...> [--to <local>]` | download; `--to` required when >1 source; `--resume`, `--force/--skip/--rename` |
 | `mkdir <remote>` | create a folder |
 | `mv <src> <dst>` / `cp <src> <dst>` | move/rename / copy; `--force/--skip/--rename` |
 | `rm <remote>` | delete (to trash by default; `--permanent`) |

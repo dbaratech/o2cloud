@@ -8,9 +8,9 @@
 
 ## 1. Current snapshot
 
-- **Version:** `0.4.0` (`Development Status :: 3 - Alpha`; `P0`–`P3.4` reliability, real SAPI protocol alignment, and test-hardening fixes landed in `[Unreleased]`)
+- **Version:** `0.4.0` (`Development Status :: 3 - Alpha`; `P0`–`P3.5` complete in `[Unreleased]`, ready for `v0.5.0`)
 - **Target:** Python 3.11+ · managed with `uv` · CI gate on Python 3.11 / 3.12 / 3.13 (`ruff check`, `ruff format --check`, `mypy src` strict, `pytest -q`)
-- **Local quality gate:** `ruff` clean · `mypy src` strict clean (34 files) · **220 unit tests passing** (+ 1 opt-in `@pytest.mark.live` smoke test verified passing against live session, skipped by default) · **89% branch coverage**
+- **Local quality gate:** `ruff` clean · `mypy src` strict clean (35 files) · **229 unit tests passing** (+ 1 opt-in `@pytest.mark.live` read-only smoke test verified passing against live session, skipped by default) · **90% branch coverage**
 - **Verified live / against official web portal bundle:** browser-assisted login (`JSESSIONID` + `validationKey`), `quota`, `account`/`whoami`, hierarchical `ls`/`mkdir`/`rmdir` (`folder/root`, `folder?action=list&parentid=`, `media?action=get&folderid=&offset=`), all-4-type batch detail (`file`/`picture`/`video`/`audio`), byte-exact `upload` + `download`, folder `share` create/list/revoke, and official web-bundle payloads for `mv` (move + rename), `cp`, `rm` (soft/permanent), `trash` (`list`/`restore`/`empty`), and media-set `share`.
 - **Primary architectural constraint:** O2's IdP enforces SMS OTP (`acr_values=2`) and the mobile app's silent OAuth2 refresh secret is fetched dynamically at runtime ([`apk-analysis.md`](apk-analysis.md)). Re-authentication on session expiry remains human-in-the-loop via `o2cloud login`.
 
@@ -23,8 +23,8 @@
 | `account` / `quota` | Complete | Confirmed | Unit + CLI | `profile?action=get`, `subscription/plan?action=get`, `media?action=get-storage-space` |
 | `ls` / `tree` | Complete | Confirmed live | Unit + CLI | Uses real hierarchy (`folder/root` + `folder?action=list&parentid=` + `media?action=get&folderid=&offset=`), enriches all 4 mediatypes (`files`/`pictures`/`videos`/`audios`), guards `tree` against folder-id cycles |
 | `stat` | Complete | Confirmed live | Unit | Resolves root/subfolders and enriches sparse media items via detail call |
-| `upload` | Complete | Confirmed live | Unit + CLI | Uses `folderid`, `X-deviceid: web-…`, `Origin`/`Referer`; supports `--recursive` / `-r`, rejects directories without `-r`, collision-safe `--rename` |
-| `download` | Complete | Confirmed live | Unit + streaming + path-traversal | Folder-scoped lookup + sparse enrichment, HTTP 2xx validation, atomic streaming write, path-traversal defense |
+| `upload` | Complete | Confirmed live | Unit + CLI | Uses `folderid`, `X-deviceid: web-…`, `Origin`/`Referer`, `acceptasynchronous=true` (>50 MiB), 4 GiB pre-flight check, `stderr` Rich progress bar; supports `--recursive` / `-r`, rejects directories without `-r`, collision-safe `--rename` |
+| `download` | Complete | Confirmed live | Unit + streaming + resume + path-traversal | Folder-scoped lookup + sparse enrichment, HTTP 2xx validation, atomic streaming write, `--resume` (`HTTP Range` + `If-Range` + `.part`), `stderr` Rich progress bar, path-traversal defense |
 | `mkdir` | Complete | Confirmed live | Unit (API + Service) | `POST /media/folder?action=save` with `parentid`, unwraps `data.folder` |
 | `mv` / `cp` / `rm` | Complete | Confirmed (live + web bundle) | Unit + CLI | `mv` moves & renames files (`save-metadata`) and renames folders (`folder?action=save`); `cp` uses `copy {id,parentid,name}`; `rm` handles files (`softdelete=true` / `media?action=delete`) & folders (`softdelete` / empty-200 `delete`) |
 | `search` | Complete (client-side) | Confirmed (no server endpoint) | Unit (API) | Paginated client-side filter over enriched media items |
@@ -115,5 +115,5 @@ Bugs that cause data/manifest corruption, silent failures, or break the frozen `
 - [x] **P3.2 — Confirm `trash list` / `trash restore` / `trash empty` endpoints** (confirmed live `POST /media/trash?action=get` and `POST /trash/folder?action=restore`, plus web portal bundle `POST /media?action=restore` and `POST /media/trash?action=empty`).
 - [x] **P3.3 — Confirm live pagination query param, nested folder hierarchy, per-type detail, upload headers, and file rename/move/copy endpoints** (confirmed live: `offset=`, `folderid=`, `GET /media/folder/root?action=get`, `GET /media/folder?action=list&parentid=`, `POST /media/<type>?action=get {data:{ids:[…]}}`, empty HTTP 200 on folder delete, `X-deviceid: web-…` + `folderid` on upload; confirmed via web bundle: `POST /upload/<type>?action=save-metadata` for rename/move and `POST /media/file?action=copy {id,parentid,name}`).
 - [x] **P3.4 — Capture labels/albums (`POST /sapi/label?action=get`), server-side search verdict, and `action=export`** (confirmed live `POST /label?action=get {data:{}}` → `labels[]`; confirmed via web bundle that there is no server-side media search endpoint and `action=export` is email sharing).
-- [ ] **P3.5 — Resumable chunked uploads (`UploadSession`) and Rich progress bars on `stderr` (non-`--json` mode).**
+- [x] **P3.5 — Large-file streaming transfers, resumable downloads (`--resume`), and Rich `stderr` progress bars** (`src/o2cloud/progress.py`, `acceptasynchronous=true` for >50 MiB uploads, 4 GiB SAPI single-file limit check, `HTTP Range` + `If-Range` + `.part` resumable downloads, silent under `--json`/`--quiet`).
 - [ ] **P3.6 — Cut and publish the first PyPI release** via GitHub Release (`v0.5.0`) + Trusted Publishing.

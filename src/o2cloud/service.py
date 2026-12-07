@@ -34,6 +34,7 @@ from .paths import (
     remote_parent,
     split_segments,
 )
+from .progress import FileProgressFactory
 from .secrets import SecretStore
 
 _log = get_logger()
@@ -238,6 +239,7 @@ class O2CloudService:
         *,
         policy: ConflictPolicy,
         recursive: bool = False,
+        on_file_progress: FileProgressFactory | None = None,
     ) -> list[BatchItem]:
         """Upload one or more local files (or directories with ``recursive=True``)."""
         items: list[BatchItem] = []
@@ -270,13 +272,33 @@ class O2CloudService:
 
         for source in valid_sources:
             if source.is_dir():
-                items.extend(self._upload_dir(source, remote_dest, policy))
+                items.extend(
+                    self._upload_dir(
+                        source,
+                        remote_dest,
+                        policy,
+                        on_file_progress=on_file_progress,
+                    )
+                )
                 continue
-            items.append(self._upload_one(source, remote_dest, folder_id, policy))
+            items.append(
+                self._upload_one(
+                    source,
+                    remote_dest,
+                    folder_id,
+                    policy,
+                    on_file_progress=on_file_progress,
+                )
+            )
         return items
 
     def _upload_dir(
-        self, source_dir: Path, remote_dest: str, policy: ConflictPolicy
+        self,
+        source_dir: Path,
+        remote_dest: str,
+        policy: ConflictPolicy,
+        *,
+        on_file_progress: FileProgressFactory | None = None,
     ) -> list[BatchItem]:
         """Recursively upload *source_dir* under *remote_dest*."""
         root_remote = remote_join(remote_dest, source_dir.name)
@@ -303,12 +325,24 @@ class O2CloudService:
                     items.append(BatchItem.failed(str(file_path), exc))
                     continue
             items.append(
-                self._upload_one(file_path, target_remote, folder_cache[target_remote], policy)
+                self._upload_one(
+                    file_path,
+                    target_remote,
+                    folder_cache[target_remote],
+                    policy,
+                    on_file_progress=on_file_progress,
+                )
             )
         return items
 
     def _upload_one(
-        self, source: Path, remote_dest: str, folder_id: str | None, policy: ConflictPolicy
+        self,
+        source: Path,
+        remote_dest: str,
+        folder_id: str | None,
+        policy: ConflictPolicy,
+        *,
+        on_file_progress: FileProgressFactory | None = None,
     ) -> BatchItem:
         target = str(source)
         if not source.exists():
@@ -327,7 +361,17 @@ class O2CloudService:
                 return resolved
             remote_name = resolved
         try:
-            result = self.media.upload(source, remote_name=remote_name, folder_id=folder_id)
+            cb = (
+                on_file_progress(f"↑ {remote_name}", source.stat().st_size)
+                if on_file_progress
+                else None
+            )
+            result = self.media.upload(
+                source,
+                remote_name=remote_name,
+                folder_id=folder_id,
+                on_progress=cb,
+            )
         except O2CloudError as exc:
             return BatchItem.failed(target, exc)
         except OSError as exc:
@@ -340,15 +384,37 @@ class O2CloudService:
         )
 
     def download(
-        self, remotes: list[str], local_dest: Path, *, policy: ConflictPolicy
+        self,
+        remotes: list[str],
+        local_dest: Path,
+        *,
+        policy: ConflictPolicy,
+        resume: bool = False,
+        on_file_progress: FileProgressFactory | None = None,
     ) -> list[BatchItem]:
         """Download one or more remote items to a local destination."""
         items: list[BatchItem] = []
         for remote in remotes:
-            items.append(self._download_one(remote, local_dest, policy))
+            items.append(
+                self._download_one(
+                    remote,
+                    local_dest,
+                    policy,
+                    resume=resume,
+                    on_file_progress=on_file_progress,
+                )
+            )
         return items
 
-    def _download_one(self, remote: str, local_dest: Path, policy: ConflictPolicy) -> BatchItem:
+    def _download_one(
+        self,
+        remote: str,
+        local_dest: Path,
+        policy: ConflictPolicy,
+        *,
+        resume: bool = False,
+        on_file_progress: FileProgressFactory | None = None,
+    ) -> BatchItem:
         try:
             item = self.resolver.resolve_item(remote)
             # Listings are sparse (no url/name); fetch full detail for the
@@ -387,7 +453,14 @@ class O2CloudService:
                 return resolved
             dest = dest.with_name(resolved)
         try:
-            written = self._client.stream_download_url(detail.url, dest)
+            cb = on_file_progress(f"↓ {name}", detail.size) if on_file_progress else None
+            written = self._client.stream_download_url(
+                detail.url,
+                dest,
+                resume=resume,
+                etag=detail.etag,
+                on_progress=cb,
+            )
         except O2CloudError as exc:
             return BatchItem.failed(remote, exc)
         except OSError as exc:

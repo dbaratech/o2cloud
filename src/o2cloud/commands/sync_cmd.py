@@ -13,6 +13,7 @@ from pathlib import Path
 import typer
 
 from ..errors import ConflictError, PartialBatchError, UsageError
+from ..progress import make_transfer_progress
 from ..service import O2CloudService
 from ..state import emit_fail
 from ..sync import ConflictResolution, SyncDirection, SyncEngine
@@ -65,14 +66,16 @@ def sync(
 
     def _op(svc: O2CloudService) -> dict[str, object]:
         engine = SyncEngine(svc, profile=state.profile)
-        plan = engine.run(
-            local,
-            remote,
-            direction=direction,
-            delete=delete,
-            dry_run=dry_run,
-            resolution=resolution,
-        )
+        with make_transfer_progress(state) as progress:
+            plan = engine.run(
+                local,
+                remote,
+                direction=direction,
+                delete=delete,
+                dry_run=dry_run,
+                resolution=resolution,
+                on_file_progress=progress.track,
+            )
         result = plan.to_dict()
         result["dry_run"] = dry_run
         result["direction"] = direction.value

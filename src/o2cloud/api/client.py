@@ -21,6 +21,7 @@ carrying the raw SAPI code in ``detail``).
 from __future__ import annotations
 
 import contextlib
+import re
 import tempfile
 import threading
 import time
@@ -28,7 +29,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Any
+from typing import IO, Any
 
 import httpx
 from tenacity import (
@@ -51,16 +52,58 @@ from ..errors import (
     ServerError,
 )
 from ..logging import get_logger
+from ..progress import ProgressCallback
 from ..secrets import SecretStore
 
 _log = get_logger()
 _default_sleep: Callable[[float], None] = time.sleep
 
-# Upload multipart part names — CONFIRMED live 2026-07-22 against the real
-# upload host: a "data" part carrying the JSON metadata (wrapped as
-# {"data": {name, size, modificationdate, …}}) and a "file" part with the bytes.
+# Upload multipart part names — confirmed live against the real upload host:
+# a "data" part carrying JSON metadata ({"data": {name, size, modificationdate, folderid?}})
+# and a "file" part with the bytes.
 UPLOAD_PART_FILE = "file"
 UPLOAD_PART_METADATA = "data"
+
+# Observed via live GET /sapi/system/information (`sapi.upload.max-size-in-mb = 4096`)
+# and the web portal uploader (`acceptasynchronous=true` for large files).
+MAX_UPLOAD_SIZE_BYTES = 4096 * 1024 * 1024  # 4 GiB
+ASYNC_UPLOAD_THRESHOLD_BYTES = 50 * 1024 * 1024  # 50 MiB
+
+_CONTENT_RANGE_TOTAL_RE = re.compile(r"^bytes\s+(?:\d+-\d+|\*)/(\d+)$", flags=re.IGNORECASE)
+
+
+class _ProgressReader:
+    """Binary file wrapper that reports cumulative bytes read while streaming."""
+
+    def __init__(self, fh: IO[bytes], total: int, callback: ProgressCallback) -> None:
+        self._fh = fh
+        self._total = total
+        self._callback = callback
+        self._read = 0
+        self._callback(0, total)
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._fh.read(size)
+        if chunk:
+            self._read += len(chunk)
+            self._callback(self._read, self._total)
+        return chunk
+
+
+def _parse_content_length(headers: httpx.Headers) -> int | None:
+    raw = headers.get("content-length")
+    if raw and raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _parse_content_range_total(headers: httpx.Headers) -> int | None:
+    raw = headers.get("content-range")
+    if not raw:
+        return None
+    match = _CONTENT_RANGE_TOTAL_RE.match(raw.strip())
+    return int(match.group(1)) if match else None
+
 
 # SAPI error-code → typed exception. Only the observed/likely codes are pinned;
 # everything else falls through to a prefix rule then :class:`ServerError`.
@@ -367,6 +410,8 @@ class SapiClient:
         *,
         remote_name: str | None = None,
         extra_metadata: dict[str, Any] | None = None,
+        on_progress: ProgressCallback | None = None,
+        max_size_bytes: int | None = MAX_UPLOAD_SIZE_BYTES,
     ) -> dict[str, Any]:
         """POST a file to the dedicated upload host (``action=save``).
 
@@ -374,11 +419,20 @@ class SapiClient:
         portal bundle): a ``data`` part carrying JSON
         ``{"data": {name, size, modificationdate, folderid?}}`` and a ``file`` part
         with the bytes, ``X-deviceid: web-<id>``, ``Origin``/``Referer`` headers.
+        Files larger than :data:`ASYNC_UPLOAD_THRESHOLD_BYTES` pass
+        ``acceptasynchronous=true`` (matching the web uploader). Enforces SAPI's
+        single-file limit (:data:`MAX_UPLOAD_SIZE_BYTES`, 4 GiB) before sending bytes.
         Returns ``{success, id, etag, status, type}``.
         """
         name = remote_name or source.name
         stat = source.stat()
         size = stat.st_size
+        if max_size_bytes is not None and size > max_size_bytes:
+            raise QuotaError(
+                f"file {name!r} ({size} bytes) exceeds SAPI single-file upload limit "
+                f"({max_size_bytes} bytes)",
+                detail={"name": name, "size": size, "max_size_bytes": max_size_bytes},
+            )
         # SAPI expects the compact UTC form "YYYYMMDDThhmmssZ" (confirmed live:
         # epoch-ms is rejected with COM-1008 on modificationdate/creationdate).
         ts = datetime.fromtimestamp(stat.st_mtime, tz=UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -398,16 +452,21 @@ class SapiClient:
         if extra_metadata:
             inner.update(extra_metadata)
 
+        params: dict[str, Any] = {"action": "save", "validationkey": self.validation_key()}
+        if size > ASYNC_UPLOAD_THRESHOLD_BYTES:
+            params["acceptasynchronous"] = "true"
+
         self._apply_session_cookies(self._upload_client)
         self._limiter.acquire()
         _log.debug("SAPI upload %s (%d bytes)", name, size)
         try:
             with source.open("rb") as fh:
-                files = {UPLOAD_PART_FILE: (name, fh, "application/octet-stream")}
+                reader: Any = _ProgressReader(fh, size, on_progress) if on_progress else fh
+                files = {UPLOAD_PART_FILE: (name, reader, "application/octet-stream")}
                 data = {UPLOAD_PART_METADATA: _json_dumps({"data": inner})}
                 response = self._upload_client.post(
                     self._upload_url,
-                    params={"action": "save", "validationkey": self.validation_key()},
+                    params=params,
                     files=files,
                     data=data,
                     headers=headers,
@@ -488,23 +547,50 @@ class SapiClient:
         self._apply_session_cookies(self._client)
         return self.get_bytes(resolved)
 
-    def stream_download_url(self, url: str, dest: Path, *, chunk_size: int = 65536) -> int:
+    def stream_download_url(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        chunk_size: int = 65536,
+        resume: bool = False,
+        etag: str | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> int:
         """Stream a media item's ``url`` to *dest* via a temp file + atomic replace.
 
-        Validates HTTP 2xx before writing, streams in chunks to avoid full-file RAM
-        buffering, and cleans up the partial temp file on any error. Returns the
-        number of bytes written.
+        Validates HTTP 2xx before writing and streams in chunks to avoid full-file
+        RAM buffering. When ``resume=True``, keeps a deterministic sidecar ``.part``
+        file, sends ``Range: bytes=<offset>-`` (plus ``If-Range: <etag>`` when given),
+        appends on HTTP 206 (or restarts cleanly on HTTP 200), and preserves the
+        ``.part`` file on mid-stream interruption so a retry continues where it stopped.
+        Returns total bytes present in the finalized file.
         """
         resolved = self._resolve_download_url(url)
         self._apply_session_cookies(self._client)
         self._limiter.acquire()
-        _log.debug("SAPI stream download %s -> %s", self._safe_url(resolved), dest)
+        _log.debug(
+            "SAPI stream download %s -> %s (resume=%s)", self._safe_url(resolved), dest, resume
+        )
         dest.parent.mkdir(parents=True, exist_ok=True)
+
+        if resume:
+            return self._stream_resumable(
+                resolved,
+                dest,
+                chunk_size=chunk_size,
+                etag=etag,
+                on_progress=on_progress,
+            )
+
         tmp_path: Path | None = None
         written = 0
         try:
             with self._client.stream("GET", resolved, follow_redirects=True) as response:
                 self._check_download_status(response.status_code, resolved)
+                total = _parse_content_length(response.headers)
+                if on_progress is not None:
+                    on_progress(0, total)
                 with tempfile.NamedTemporaryFile(
                     dir=dest.parent, prefix=".o2cloud-", suffix=".part", delete=False
                 ) as tmp:
@@ -513,6 +599,8 @@ class SapiClient:
                         if chunk:
                             tmp.write(chunk)
                             written += len(chunk)
+                            if on_progress is not None:
+                                on_progress(written, total)
             if tmp_path is not None:
                 tmp_path.replace(dest)
             return written
@@ -529,6 +617,70 @@ class SapiClient:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink()
             raise
+
+    def _stream_resumable(
+        self,
+        resolved: str,
+        dest: Path,
+        *,
+        chunk_size: int,
+        etag: str | None,
+        on_progress: ProgressCallback | None,
+    ) -> int:
+        part_path = dest.with_name(f".{dest.name}.o2cloud.part")
+        existing = part_path.stat().st_size if part_path.exists() else 0
+        req_headers: dict[str, str] = {}
+        if existing > 0:
+            req_headers["Range"] = f"bytes={existing}-"
+            if etag:
+                req_headers["If-Range"] = etag
+
+        try:
+            with self._client.stream(
+                "GET", resolved, headers=req_headers or None, follow_redirects=True
+            ) as response:
+                if response.status_code == 416 and existing > 0:
+                    range_total = _parse_content_range_total(response.headers)
+                    if range_total is not None and range_total == existing:
+                        if on_progress is not None:
+                            on_progress(existing, existing)
+                        part_path.replace(dest)
+                        return existing
+                    with contextlib.suppress(OSError):
+                        part_path.unlink()
+                    return self._stream_resumable(
+                        resolved,
+                        dest,
+                        chunk_size=chunk_size,
+                        etag=etag,
+                        on_progress=on_progress,
+                    )
+
+                self._check_download_status(response.status_code, resolved)
+                is_partial = response.status_code == 206 and existing > 0
+                mode = "ab" if is_partial else "wb"
+                written = existing if is_partial else 0
+                content_len = _parse_content_length(response.headers)
+                total = _parse_content_range_total(response.headers) or (
+                    (written + content_len) if content_len is not None else None
+                )
+                if on_progress is not None:
+                    on_progress(written, total)
+                with part_path.open(mode) as fh:
+                    for chunk in response.iter_bytes(chunk_size=chunk_size):
+                        if chunk:
+                            fh.write(chunk)
+                            written += len(chunk)
+                            if on_progress is not None:
+                                on_progress(written, total)
+            part_path.replace(dest)
+            return written
+        except httpx.TransportError as exc:
+            # Keep part_path on transport failure so a subsequent --resume continues.
+            raise NetworkError(
+                f"transport error downloading content: {exc}",
+                detail={"url": self._safe_url(resolved)},
+            ) from exc
 
     # --- lifecycle --------------------------------------------------------
     def close(self) -> None:
@@ -553,4 +705,10 @@ def _json_dumps(value: dict[str, Any]) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-__all__ = ["SapiClient", "UPLOAD_PART_FILE", "UPLOAD_PART_METADATA"]
+__all__ = [
+    "SapiClient",
+    "UPLOAD_PART_FILE",
+    "UPLOAD_PART_METADATA",
+    "MAX_UPLOAD_SIZE_BYTES",
+    "ASYNC_UPLOAD_THRESHOLD_BYTES",
+]

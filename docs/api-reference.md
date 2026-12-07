@@ -155,8 +155,11 @@ password; the SMS one-time code is mandatory.
   **`X-deviceid: web-<id>`**, `Origin`/`Referer: https://cloud.o2online.es` (do not send
   `x-funambol-file-size` on `/sapi/upload?action=save`). **Date format:** `modificationdate`/`creationdate`
   MUST be the compact UTC string **`YYYYMMDDThhmmssZ`** — epoch-ms is rejected with `COM-1008`.
-  **Response JSON:** `{ success, id, etag, status, type }`. **Eventual consistency:** after upload
-  the item may take a few seconds to appear in listings; poll `POST /sapi/media?action=get-validation-status`.
+  **Response JSON:** `{ success, id, etag, status, type }`. Single-file limit reported by
+  `GET /sapi/system/information` is `4096 MiB` (`sapi.upload.max-size-in-mb`); for large files
+  (>50 MiB) the web uploader appends `&acceptasynchronous=true`. **Eventual consistency:** after
+  upload the item may take a few seconds to appear in listings; poll
+  `POST /sapi/media?action=get-validation-status`.
 - **Rename / move media item** — `POST /sapi/upload/<type>?action=save-metadata` with
   `application/x-www-form-urlencoded` field `data={"data":{"id":<id>,"name"?:<name>,"folderid"?:<int>}}`.
 - **Delete (permanent)** — `POST /sapi/media?action=delete` body `{"data":{"ids":[<id>,…]}}` (works

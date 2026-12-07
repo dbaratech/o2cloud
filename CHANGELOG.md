@@ -12,8 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prioritized project status and backlog tracker ([`docs/roadmap.md`](docs/roadmap.md)).
 - Recursive directory upload (`o2cloud upload <dir> --recursive` / `-r`), creating missing remote
   subdirectories and rejecting directories cleanly with `UsageError` when `-r` is omitted.
-- Streaming atomic downloads (`SapiClient.stream_download_url`) using a temporary `.part` file and
-  atomic replace, with HTTP status validation mapped to the typed error taxonomy.
+- Streaming atomic downloads (`SapiClient.stream_download_url`) with HTTP status validation and
+  resumable `--resume` support (`HTTP Range` + `If-Range` + `.part` preservation on transport error).
+- Rich transfer progress bars rendered strictly to `stderr` (`src/o2cloud/progress.py`) for
+  `upload`, `download`, and `sync` (automatically disabled under `--json` and `--quiet`).
+- Large-file upload safeguards: pre-flight 4 GiB SAPI limit check (`QuotaError`) and
+  `acceptasynchronous=true` for files over 50 MiB (matching the official web uploader).
 - Media listing pagination (`MediaApi.list_all`, `TrashApi.list`) while `more` is `True`, with a
   repeat-page loop guard.
 - Request rate limiting in `SapiClient` driven by `config.request_rate_per_sec` and redacted

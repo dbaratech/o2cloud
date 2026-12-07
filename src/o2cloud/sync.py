@@ -43,6 +43,7 @@ from .config import DEFAULT_PROFILE, state_dir
 from .errors import O2CloudError
 from .logging import get_logger
 from .paths import normalize_remote, remote_join
+from .progress import FileProgressFactory
 from .service import O2CloudService
 
 _log = get_logger()
@@ -431,6 +432,7 @@ class SyncEngine:
         delete: bool = False,
         dry_run: bool = False,
         resolution: ConflictResolution = ConflictResolution.NONE,
+        on_file_progress: FileProgressFactory | None = None,
     ) -> SyncPlan:
         """Execute the sync plan with per-action manifest commits under a lock."""
         mpath = manifest_path(local_root, remote_root, profile=self.profile)
@@ -461,6 +463,7 @@ class SyncEngine:
                         remote_sigs,
                         remote_items,
                         writer,
+                        on_file_progress=on_file_progress,
                     )
                 )
         return SyncPlan(actions=executed)
@@ -474,6 +477,8 @@ class SyncEngine:
         remote_sigs: dict[str, str],
         remote_items: dict[str, MediaItem],
         writer: ManifestWriter,
+        *,
+        on_file_progress: FileProgressFactory | None = None,
     ) -> SyncAction:
         """Execute one action; advance the baseline only on confirmed success."""
         from .service import ConflictPolicy
@@ -494,6 +499,7 @@ class SyncEngine:
                     [local_file],
                     target_remote_dir,
                     policy=ConflictPolicy.FORCE,
+                    on_file_progress=on_file_progress,
                 )
                 outcome = batch[0] if batch else None
                 if outcome is None or outcome.status != "ok":
@@ -531,6 +537,8 @@ class SyncEngine:
                     [remote_target],
                     target_file,
                     policy=ConflictPolicy.FORCE,
+                    resume=True,
+                    on_file_progress=on_file_progress,
                 )
                 outcome = batch[0] if batch else None
                 if outcome is None or outcome.status != "ok":

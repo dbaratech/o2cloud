@@ -13,6 +13,7 @@ import typer
 
 from ..errors import O2CloudError, UsageError
 from ..output import BatchItem
+from ..progress import make_transfer_progress
 from ..service import ConflictPolicy, O2CloudService
 from ..state import AppState, emit_fail
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
@@ -115,7 +116,14 @@ def upload(
     dest = to if to is not None else state.config.default_remote_root
 
     def _op(svc: O2CloudService) -> list[BatchItem]:
-        return svc.upload(sources, dest, policy=policy, recursive=recursive)
+        with make_transfer_progress(state) as progress:
+            return svc.upload(
+                sources,
+                dest,
+                policy=policy,
+                recursive=recursive,
+                on_file_progress=progress.track,
+            )
 
     run_batch(state, "upload", _op)
 
@@ -126,6 +134,11 @@ def download(
     to: str | None = typer.Option(
         None, "--to", help="Local destination. Optional for a single source; required when >1."
     ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        help="Resume an interrupted download from its .part file using HTTP Range.",
+    ),
     force: bool = _FORCE,
     skip: bool = _SKIP,
     rename: bool = _RENAME,
@@ -134,7 +147,7 @@ def download(
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Download remote files/dirs to a local path. '--to' is required with 2+ sources."""
+    """Download remote files to a local path. '--to' is required with 2+ sources."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     policy = _conflict_policy(state, "download", force=force, skip=skip, rename=rename)
     if len(remotes) > 1 and to is None:
@@ -152,7 +165,14 @@ def download(
     )
 
     def _op(svc: O2CloudService) -> list[BatchItem]:
-        return svc.download(remotes, local_dest, policy=policy)
+        with make_transfer_progress(state) as progress:
+            return svc.download(
+                remotes,
+                local_dest,
+                policy=policy,
+                resume=resume,
+                on_file_progress=progress.track,
+            )
 
     run_batch(state, "download", _op)
 

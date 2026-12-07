@@ -39,7 +39,7 @@ src/o2cloud/
   auth/
     oidc.py              login orchestration + validationKey/cookie extraction and persistence
     browser.py           Playwright browser-assisted login (optional; harvests httpOnly JSESSIONID)
-  config.py secrets.py session.py logging.py errors.py output.py state.py   infrastructure
+  config.py secrets.py session.py logging.py errors.py output.py progress.py state.py   infrastructure
 tests/                   unit tests (mocked SAPI via respx; fake browser) — no live network in CI
 docs/                    architecture, roadmap, API reference, APK analysis, agent usage, and testing guides
 ```
