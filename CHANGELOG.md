@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Recursive directory download (`o2cloud download <remote> --recursive` / `-r`), preserving remote
+  folder hierarchies under the local destination, rejecting remote folders cleanly with `UsageError`
+  when `-r` is omitted, and enforcing path-traversal confinement on every folder and file entry.
+- Sync exclusion filters (`--exclude` / `-x <glob>`, repeatable) and `.o2cloudignore` auto-loading
+  (`--ignore-file <path>` / `--no-ignore-file`), applied consistently across local, remote, and
+  baseline diffing so excluded paths are never transferred or deleted.
+- `o2cloud mkdir --parents` (`-p`) to create intermediate remote folders via `ensure_folder()`.
+- `o2cloud tree --max-depth` (`-L N`) to limit recursion depth.
+- `o2cloud ls --sort name|size|date`, `--reverse`, and `--type folder|file|picture|video|audio`.
+- `o2cloud search --in <folder>`, `--type <mediatype>`, and `--glob` (`-g`) for folder-scoped,
+  type-filtered, and wildcard searches.
+- `o2cloud labels` (`LabelsApi` over confirmed `POST /sapi/label?action=get`) for read-only
+  album/label listings with pagination and repeat-page loop protection.
+- `o2cloud quota --counts` to include per-type media counts (`GET /sapi/media/<type>?action=count`).
+- `o2cloud du [remote]` (`--max-depth` / `-L`) for recursive remote storage summaries with per-type
+  and rolled-up subfolder breakdowns.
+- Bounded concurrent transfers (`--jobs` / `-j`, 1–8, default `1`) on `upload`, `download`, and
+  `sync`, backed by a thread-safe cookie jar in `SapiClient`, sequential folder pre-creation, and
+  serialized manifest commits.
+- Clean human-readable tables and summaries (non-`--json` mode) for `ls`, `tree`, `search`, `quota`,
+  `du`, `labels`, and `sync` (`--json` envelopes remain strictly unchanged).
+
+### Fixed
+
+- `SyncEngine._scan_local()` now automatically skips internal download sidecar/temp files
+  (`.o2cloud-*.part`, `.*.o2cloud.part`) so interrupted sync downloads are never uploaded back.
+
+### Security
+
+- `SyncEngine._apply()` now confines `delete_local` targets to the resolved local sync root
+  (matching the existing `download` traversal guard).
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

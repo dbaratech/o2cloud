@@ -16,6 +16,7 @@ from .commands import (
     auth_cmd,
     config_cmd,
     files_cmd,
+    labels_cmd,
     share_cmd,
     sync_cmd,
     trash_cmd,
@@ -93,6 +94,7 @@ files_cmd.register(app)
 sync_cmd.register(app)
 share_cmd.register(app)
 trash_cmd.register(app)
+labels_cmd.register(app)
 config_cmd.register(app)
 
 

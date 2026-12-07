@@ -22,6 +22,7 @@ from ._run import run, run_batch
 _FORCE = typer.Option(False, "--force", help="Overwrite an existing destination.")
 _SKIP = typer.Option(False, "--skip", help="Intentionally skip an existing destination (skipped).")
 _RENAME = typer.Option(False, "--rename", help="Auto-suffix to avoid an existing destination.")
+_JOBS = typer.Option(1, "--jobs", "-j", help="Concurrent file transfers (1-8; default: 1).")
 
 
 def _conflict_policy(
@@ -46,6 +47,14 @@ def ls(
     ctx: typer.Context,
     remote: str = typer.Argument("/", help="Remote folder to list."),
     detail: bool = _DETAIL_OPT,
+    sort: str | None = typer.Option(None, "--sort", help="Sort entries by: name, size, or date."),
+    reverse: bool = typer.Option(False, "--reverse", help="Reverse listing sort order."),
+    item_type: str | None = typer.Option(
+        None,
+        "--type",
+        "-t",
+        help="Filter by entry type: folder, file, picture, video, or audio.",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -56,7 +65,16 @@ def ls(
     run(
         state,
         "ls",
-        lambda svc: [i.model_dump(mode="json") for i in svc.list_dir(remote, detail=detail)],
+        lambda svc: [
+            i.model_dump(mode="json")
+            for i in svc.list_dir(
+                remote,
+                detail=detail,
+                sort=sort,
+                reverse=reverse,
+                mediatype=item_type,
+            )
+        ],
     )
 
 
@@ -64,6 +82,12 @@ def tree(
     ctx: typer.Context,
     remote: str = typer.Argument("/", help="Remote folder to list recursively."),
     detail: bool = _DETAIL_OPT,
+    max_depth: int | None = typer.Option(
+        None,
+        "--max-depth",
+        "-L",
+        help="Maximum directory depth to recurse (1 = immediate children only).",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -74,7 +98,9 @@ def tree(
     run(
         state,
         "tree",
-        lambda svc: [i.model_dump(mode="json") for i in svc.tree(remote, detail=detail)],
+        lambda svc: [
+            i.model_dump(mode="json") for i in svc.tree(remote, detail=detail, max_depth=max_depth)
+        ],
     )
 
 
@@ -98,6 +124,7 @@ def upload(
         None, "--to", help="Remote destination. Optional for a single source; required when >1."
     ),
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Recurse into directories."),
+    jobs: int = _JOBS,
     force: bool = _FORCE,
     skip: bool = _SKIP,
     rename: bool = _RENAME,
@@ -122,6 +149,7 @@ def upload(
                 dest,
                 policy=policy,
                 recursive=recursive,
+                jobs=jobs,
                 on_file_progress=progress.track,
             )
 
@@ -134,11 +162,15 @@ def download(
     to: str | None = typer.Option(
         None, "--to", help="Local destination. Optional for a single source; required when >1."
     ),
+    recursive: bool = typer.Option(
+        False, "--recursive", "-r", help="Recurse into remote directories."
+    ),
     resume: bool = typer.Option(
         False,
         "--resume",
         help="Resume an interrupted download from its .part file using HTTP Range.",
     ),
+    jobs: int = _JOBS,
     force: bool = _FORCE,
     skip: bool = _SKIP,
     rename: bool = _RENAME,
@@ -147,7 +179,7 @@ def download(
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Download remote files to a local path. '--to' is required with 2+ sources."""
+    """Download remote files/dirs to a local path. '--to' is required with 2+ sources."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     policy = _conflict_policy(state, "download", force=force, skip=skip, rename=rename)
     if len(remotes) > 1 and to is None:
@@ -170,7 +202,9 @@ def download(
                 remotes,
                 local_dest,
                 policy=policy,
+                recursive=recursive,
                 resume=resume,
+                jobs=jobs,
                 on_file_progress=progress.track,
             )
 
@@ -180,6 +214,9 @@ def download(
 def mkdir(
     ctx: typer.Context,
     remote: str = typer.Argument(..., help="Remote folder to create."),
+    parents: bool = typer.Option(
+        False, "--parents", "-p", help="Create missing parent directories as needed."
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -189,7 +226,7 @@ def mkdir(
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
-        svc.mkdir(remote)
+        svc.mkdir(remote, parents=parents)
         return {"created": remote}
 
     run(state, "mkdir", _op, human=f"created {remote}")
@@ -282,7 +319,22 @@ def rm(
 
 def search(
     ctx: typer.Context,
-    query: str = typer.Argument(..., help="Search query."),
+    query: str = typer.Argument(..., help="Search query (substring, or glob with --glob)."),
+    in_folder: str | None = typer.Option(
+        None, "--in", help="Restrict search to a single remote folder."
+    ),
+    item_type: str | None = typer.Option(
+        None,
+        "--type",
+        "-t",
+        help="Filter by media type: file, picture, video, or audio.",
+    ),
+    use_glob: bool = typer.Option(
+        False,
+        "--glob",
+        "-g",
+        help="Match query as a case-insensitive glob pattern (e.g. '*.pdf').",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -293,14 +345,42 @@ def search(
     run(
         state,
         "search",
-        lambda svc: [i.model_dump(mode="json") for i in svc.search(query)],
+        lambda svc: [
+            i.model_dump(mode="json")
+            for i in svc.search(
+                query,
+                folder=in_folder,
+                mediatype=item_type,
+                use_glob=use_glob,
+            )
+        ],
     )
+
+
+def du(
+    ctx: typer.Context,
+    remote: str = typer.Argument("/", help="Remote folder to summarize."),
+    max_depth: int | None = typer.Option(
+        None,
+        "--max-depth",
+        "-L",
+        help="Subfolder depth to include in breakdown (default: 1 = direct subfolders).",
+    ),
+    json: bool = JSON_OPT,
+    verbose: bool = VERBOSE_OPT,
+    quiet: bool = QUIET_OPT,
+    profile: str = PROFILE_OPT,
+) -> None:
+    """Summarize recursive storage usage for a remote folder."""
+    state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    run(state, "du", lambda svc: svc.du(remote, max_depth=max_depth).model_dump(mode="json"))
 
 
 def register(app: typer.Typer) -> None:
     app.command("ls")(ls)
     app.command("tree")(tree)
     app.command("stat")(stat)
+    app.command("du")(du)
     app.command("upload")(upload)
     app.command("download")(download)
     app.command("mkdir")(mkdir)
@@ -315,6 +395,7 @@ __all__ = [
     "ls",
     "tree",
     "stat",
+    "du",
     "upload",
     "download",
     "mkdir",

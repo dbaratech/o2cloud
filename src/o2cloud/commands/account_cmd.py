@@ -42,6 +42,11 @@ def _safe_plan(svc: O2CloudService) -> list[Plan]:
 
 def quota(
     ctx: typer.Context,
+    counts: bool = typer.Option(
+        False,
+        "--counts",
+        help="Include per-type media item counts (file/picture/video/audio).",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -51,8 +56,10 @@ def quota(
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
-        q = svc.storage_quota()
-        return q.model_dump(mode="json")
+        payload: dict[str, object] = svc.storage_quota().model_dump(mode="json")
+        if counts:
+            payload["counts"] = svc.media_counts()
+        return payload
 
     run(state, "quota", _op)
 

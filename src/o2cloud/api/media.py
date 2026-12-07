@@ -17,6 +17,7 @@ Confirmed live & against the O2 Cloud web portal bundle:
 from __future__ import annotations
 
 import builtins
+import fnmatch
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -316,20 +317,29 @@ class MediaApi:
         *,
         limit: int = 500,
         folder_id: str | None = None,
+        mediatype: str | None = None,
+        use_glob: bool = False,
     ) -> Sequence[MediaItem]:
         """Client-side search (confirmed: the web portal has no server search endpoint).
 
-        Enriches sparse media items (those without ``name``) via batch detail so
-        substring searches work against real sparse SAPI listings, then filters
-        case-insensitively over ``name``, ``id``, and ``path``.
+        Optionally scopes to *folder_id* and filters by *mediatype* before batch
+        enrichment to minimize detail API calls. Matches case-insensitively by
+        substring (default) or glob pattern (``use_glob=True``) over ``name``,
+        ``id``, and ``path``.
         """
         needle = query.casefold()
         items = self.list_all(page_size=limit, folder_id=folder_id)
+        if mediatype is not None:
+            items = [it for it in items if it.mediatype == mediatype]
         self.enrich(items, only_missing_name=True)
         out: builtins.list[MediaItem] = []
         for item in items:
             haystacks = [item.name or "", item.id, item.path or ""]
-            if any(needle in h.casefold() for h in haystacks):
+            if use_glob:
+                matched = any(fnmatch.fnmatchcase(h.casefold(), needle) for h in haystacks if h)
+            else:
+                matched = any(needle in h.casefold() for h in haystacks)
+            if matched:
                 out.append(item)
         return out
 

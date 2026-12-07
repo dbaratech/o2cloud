@@ -253,6 +253,30 @@ class TrashItem(_IdCoercingModel):
     deleted_at: datetime | None = None
 
 
+class Label(_IdCoercingModel):
+    """An album / label returned by ``POST /sapi/label?action=get``."""
+
+    id: str
+    name: str | None = None
+    type: str | None = None
+    count: int | None = None
+    shared: bool | None = None
+    date: int | None = None
+
+
+class DiskUsage(BaseModel):
+    """Recursive storage summary for a remote folder (``o2cloud du``)."""
+
+    model_config = _Provisional
+
+    path: str
+    total_bytes: int = 0
+    files: int = 0
+    folders: int = 0
+    by_type: dict[str, dict[str, int]] = Field(default_factory=dict)
+    children: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class UploadSession(BaseModel):
     """Resumable-upload session state (committed-offset).
 
@@ -331,6 +355,8 @@ __all__ = [
     "ValidationEntry",
     "ShareLink",
     "TrashItem",
+    "Label",
+    "DiskUsage",
     "UploadSession",
     "SyncAction",
     "SyncPlan",

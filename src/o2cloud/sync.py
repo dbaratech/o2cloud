@@ -31,16 +31,20 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import fnmatch
 import hashlib
 import json
 import os
+import re
 import threading
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .api.models import MediaItem, SyncAction, SyncPlan
 from .config import DEFAULT_PROFILE, state_dir
-from .errors import O2CloudError
+from .errors import O2CloudError, UsageError
 from .logging import get_logger
 from .paths import normalize_remote, remote_join
 from .progress import FileProgressFactory
@@ -365,6 +369,93 @@ class ManifestWriter:
         tmp.replace(self._path)
 
 
+def load_ignore_patterns(path: Path) -> list[str]:
+    """Read exclude patterns from an ignore file (skipping blank lines and ``#`` comments)."""
+    patterns: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        patterns.append(line)
+    return patterns
+
+
+def _is_internal_temp_file(rel_path: str) -> bool:
+    """Return True for o2cloud's own download ``.part`` sidecar/temp files."""
+    name = rel_path.rsplit("/", 1)[-1]
+    return (name.startswith(".o2cloud-") and name.endswith(".part")) or (
+        name.startswith(".") and name.endswith(".o2cloud.part")
+    )
+
+
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX glob with ``**`` support into an anchored regex."""
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def is_excluded(rel_path: str, patterns: Sequence[str]) -> bool:
+    """Return True if *rel_path* (POSIX relative path) matches any exclude pattern.
+
+    Supports:
+    * Bare name/glob patterns (no ``/``): e.g. ``*.tmp``, ``.DS_Store``, ``.git``
+      — matches any path segment so ``.git`` excludes ``.git/HEAD`` and ``sub/.git/config``.
+    * Trailing-slash directory patterns: e.g. ``node_modules/``, ``build/out/``
+      — matches everything beneath that directory.
+    * Path globs (with ``/`` and optional ``**``): e.g. ``docs/*.draft``, ``**/cache/**``.
+    """
+    norm = rel_path.replace("\\", "/").lstrip("/")
+    if not norm:
+        return False
+    segments = norm.split("/")
+    for raw in patterns:
+        pat = raw.strip().replace("\\", "/")
+        if not pat or pat.startswith("#"):
+            continue
+        dir_only = pat.endswith("/")
+        while pat.startswith("./"):
+            pat = pat[2:]
+        pat = pat.lstrip("/")
+        if dir_only:
+            pat = pat.rstrip("/")
+        if not pat:
+            continue
+        if "/" not in pat:
+            # Directory-only bare pattern matches any parent folder segment (not the leaf file).
+            target_segments = segments[:-1] if dir_only else segments
+            if any(fnmatch.fnmatchcase(seg, pat) for seg in target_segments):
+                return True
+        else:
+            if dir_only:
+                if _compile_glob(pat + "/**").match(norm):
+                    return True
+            elif _compile_glob(pat).match(norm):
+                return True
+    return False
+
+
 # --- engine -----------------------------------------------------------------
 class SyncEngine:
     """Three-way directory sync over the injected service."""
@@ -374,7 +465,9 @@ class SyncEngine:
         self.profile = profile
 
     # --- snapshots --------------------------------------------------------
-    def _scan_local(self, local_root: Path) -> tuple[dict[str, str], dict[str, Path]]:
+    def _scan_local(
+        self, local_root: Path, *, exclude: Sequence[str] = ()
+    ) -> tuple[dict[str, str], dict[str, Path]]:
         sigs: dict[str, str] = {}
         files: dict[str, Path] = {}
         if not local_root.exists():
@@ -382,11 +475,15 @@ class SyncEngine:
         for path in sorted(local_root.rglob("*")):
             if path.is_file():
                 rel = path.relative_to(local_root).as_posix()
+                if _is_internal_temp_file(rel) or (exclude and is_excluded(rel, exclude)):
+                    continue
                 sigs[rel] = local_signature(path)
                 files[rel] = path
         return sigs, files
 
-    def _scan_remote(self, remote_root: str) -> tuple[dict[str, str], dict[str, MediaItem]]:
+    def _scan_remote(
+        self, remote_root: str, *, exclude: Sequence[str] = ()
+    ) -> tuple[dict[str, str], dict[str, MediaItem]]:
         sigs: dict[str, str] = {}
         items: dict[str, MediaItem] = {}
         for item in self.service.tree(remote_root):
@@ -395,6 +492,8 @@ class SyncEngine:
             name = item.name or item.id
             full = item.path or remote_join(remote_root, name)
             rel = _relativize(full, remote_root)
+            if exclude and is_excluded(rel, exclude):
+                continue
             sigs[rel] = remote_signature(item)
             items[rel] = item
         return sigs, items
@@ -408,13 +507,19 @@ class SyncEngine:
         direction: SyncDirection,
         delete: bool = False,
         resolution: ConflictResolution = ConflictResolution.NONE,
+        exclude: Sequence[str] = (),
     ) -> SyncPlan:
         """Compute the three-way action plan (``--dry-run`` renders this)."""
         manifest = load_manifest(manifest_path(local_root, remote_root, profile=self.profile))
-        local_sigs, _ = self._scan_local(local_root)
-        remote_sigs, _ = self._scan_remote(remote_root)
+        local_sigs, _ = self._scan_local(local_root, exclude=exclude)
+        remote_sigs, _ = self._scan_remote(remote_root, exclude=exclude)
+        baseline = (
+            {p: e for p, e in manifest.entries.items() if not is_excluded(p, exclude)}
+            if exclude
+            else manifest.entries
+        )
         return diff(
-            manifest.entries,
+            baseline,
             local_sigs,
             remote_sigs,
             direction=direction,
@@ -432,15 +537,24 @@ class SyncEngine:
         delete: bool = False,
         dry_run: bool = False,
         resolution: ConflictResolution = ConflictResolution.NONE,
+        exclude: Sequence[str] = (),
+        jobs: int = 1,
         on_file_progress: FileProgressFactory | None = None,
     ) -> SyncPlan:
         """Execute the sync plan with per-action manifest commits under a lock."""
+        if jobs < 1 or jobs > 8:
+            raise UsageError(f"--jobs must be between 1 and 8 (got {jobs})")
         mpath = manifest_path(local_root, remote_root, profile=self.profile)
         manifest = load_manifest(mpath)
-        local_sigs, local_files = self._scan_local(local_root)
-        remote_sigs, remote_items = self._scan_remote(remote_root)
+        local_sigs, _ = self._scan_local(local_root, exclude=exclude)
+        remote_sigs, remote_items = self._scan_remote(remote_root, exclude=exclude)
+        baseline = (
+            {p: e for p, e in manifest.entries.items() if not is_excluded(p, exclude)}
+            if exclude
+            else manifest.entries
+        )
         computed = diff(
-            manifest.entries,
+            baseline,
             local_sigs,
             remote_sigs,
             direction=direction,
@@ -453,19 +567,52 @@ class SyncEngine:
         executed: list[SyncAction] = []
         with SyncLock(mpath):
             writer = ManifestWriter(mpath, manifest)
-            for action in computed.actions:
-                executed.append(
-                    self._apply(
-                        action,
-                        local_root,
-                        remote_root,
-                        local_sigs,
-                        remote_sigs,
-                        remote_items,
-                        writer,
-                        on_file_progress=on_file_progress,
-                    )
+            if jobs > 1 and len(computed.actions) > 1:
+                # Pre-create required remote upload directories sequentially so sibling
+                # transfers never race to create the same folder twice.
+                upload_dirs = sorted(
+                    {
+                        remote_join(remote_root, _dirname(a.path))
+                        if _dirname(a.path)
+                        else normalize_remote(remote_root)
+                        for a in computed.actions
+                        if a.op == "upload"
+                    }
                 )
+                for remote_dir in upload_dirs:
+                    with contextlib.suppress(O2CloudError):
+                        self.service.ensure_folder(remote_dir)
+
+                with ThreadPoolExecutor(max_workers=jobs) as pool:
+                    executed = list(
+                        pool.map(
+                            lambda action: self._apply(
+                                action,
+                                local_root,
+                                remote_root,
+                                local_sigs,
+                                remote_sigs,
+                                remote_items,
+                                writer,
+                                on_file_progress=on_file_progress,
+                            ),
+                            computed.actions,
+                        )
+                    )
+            else:
+                for action in computed.actions:
+                    executed.append(
+                        self._apply(
+                            action,
+                            local_root,
+                            remote_root,
+                            local_sigs,
+                            remote_sigs,
+                            remote_items,
+                            writer,
+                            on_file_progress=on_file_progress,
+                        )
+                    )
         return SyncPlan(actions=executed)
 
     def _apply(
@@ -556,7 +703,14 @@ class SyncEngine:
                     remote_id=remote_id,
                 )
             elif action.op == "delete_local":
-                target = local_root / path
+                resolved_root = local_root.resolve()
+                target = (resolved_root / path).resolve()
+                if not target.is_relative_to(resolved_root):
+                    return SyncAction(
+                        op="failed",
+                        path=path,
+                        reason="refusing to delete outside sync local root",
+                    )
                 if target.exists():
                     target.unlink()
                 writer.commit(path, local_sig=None, remote_sig=None)
@@ -606,5 +760,7 @@ __all__ = [
     "load_manifest",
     "local_signature",
     "remote_signature",
+    "load_ignore_patterns",
+    "is_excluded",
     "diff",
 ]

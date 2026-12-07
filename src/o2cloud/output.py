@@ -223,7 +223,7 @@ def emit_success(
     if json_mode:
         _write_json(success_envelope(command, data), stream)
     else:
-        stream.write((human if human is not None else _human_repr(data)) + "\n")
+        stream.write((human if human is not None else _human_repr(data, command=command)) + "\n")
         stream.flush()
     return EXIT_OK
 
@@ -272,15 +272,150 @@ def emit_batch(
     return exit_code
 
 
-def _human_repr(data: Any) -> str:
+def format_bytes(num_bytes: int | None) -> str:
+    """Format a byte count as a compact binary-unit string (e.g. ``1.5 MiB``)."""
+    if num_bytes is None:
+        return "-"
+    if num_bytes < 0:
+        return "unlimited"
+    size = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024.0 or unit == "TiB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{num_bytes} B"  # pragma: no cover
+
+
+def _format_table(
+    headers: list[str], rows: list[list[str]], *, right_align: frozenset[int] = frozenset()
+) -> str:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def _fmt(row: list[str]) -> str:
+        parts = [
+            cell.rjust(widths[i]) if i in right_align else cell.ljust(widths[i])
+            for i, cell in enumerate(row)
+        ]
+        return "  ".join(parts).rstrip()
+
+    lines = [_fmt(headers), _fmt(["-" * w for w in widths])]
+    lines.extend(_fmt(r) for r in rows)
+    return "\n".join(lines)
+
+
+def _human_media_list(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "(empty)"
+    rows: list[list[str]] = []
+    for it in items:
+        kind = str(it.get("mediatype") or "file")
+        size = "-" if kind == "folder" else format_bytes(it.get("size"))
+        label = str(it.get("path") or it.get("name") or it.get("id") or "")
+        rows.append([kind, size, label])
+    return _format_table(["TYPE", "SIZE", "NAME"], rows, right_align=frozenset({1}))
+
+
+def _human_quota(data: dict[str, Any]) -> str:
+    nolimit = bool(data.get("nolimit"))
+    total = "unlimited" if nolimit else format_bytes(data.get("quota"))
+    used = format_bytes(data.get("used"))
+    free = "unlimited" if nolimit else format_bytes(data.get("free"))
+    trash = format_bytes(data.get("softdeleted"))
+    lines = [f"Used:  {used} / {total}", f"Free:  {free}", f"Trash: {trash}"]
+    counts = data.get("counts")
+    if isinstance(counts, dict):
+        parts = [f"{k}={counts[k]}" for k in ("file", "picture", "video", "audio") if k in counts]
+        total_cnt = counts.get("total")
+        lines.append(f"Items: {total_cnt} ({', '.join(parts)})")
+    return "\n".join(lines)
+
+
+def _human_du(data: dict[str, Any]) -> str:
+    path = data.get("path", "/")
+    total = format_bytes(data.get("total_bytes"))
+    files = data.get("files", 0)
+    folders = data.get("folders", 0)
+    lines = [f"{path}  {total}  ({files} files, {folders} folders)"]
+    by_type = data.get("by_type")
+    if isinstance(by_type, dict) and by_type:
+        parts = [
+            f"{k}: {v.get('count', 0)} ({format_bytes(v.get('bytes'))})"
+            for k, v in by_type.items()
+            if isinstance(v, dict)
+        ]
+        lines.append("By type: " + ", ".join(parts))
+    children = data.get("children")
+    if isinstance(children, list) and children:
+        rows = [
+            [format_bytes(c.get("bytes")), str(c.get("files", 0)), str(c.get("path", ""))]
+            for c in children
+            if isinstance(c, dict)
+        ]
+        if rows:
+            lines.append("")
+            lines.append(
+                _format_table(["SIZE", "FILES", "PATH"], rows, right_align=frozenset({0, 1}))
+            )
+    return "\n".join(lines)
+
+
+def _human_labels(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "(no labels)"
+    rows = [
+        [
+            str(it.get("id", "")),
+            str(it.get("count") if it.get("count") is not None else "-"),
+            str(it.get("name") or it.get("id") or ""),
+        ]
+        for it in items
+    ]
+    return _format_table(["ID", "ITEMS", "NAME"], rows, right_align=frozenset({1}))
+
+
+def _human_sync(data: dict[str, Any]) -> str:
+    direction = data.get("direction", "two-way")
+    dry_run = bool(data.get("dry_run"))
+    header = f"sync ({direction}{' — dry-run' if dry_run else ''})"
+    actions = data.get("actions")
+    if not isinstance(actions, list) or not actions:
+        return f"{header}: already in sync"
+    rows = [
+        [str(a.get("op", "")), str(a.get("path", "")), str(a.get("reason") or "")]
+        for a in actions
+        if isinstance(a, dict)
+    ]
+    lines = [header, _format_table(["ACTION", "PATH", "REASON"], rows)]
+    conflicts = data.get("conflicts", 0)
+    failures = data.get("failures", 0)
+    if conflicts or failures:
+        lines.append(f"Summary: {conflicts} conflict(s), {failures} failure(s)")
+    return "\n".join(lines)
+
+
+def _human_repr(data: Any, *, command: str | None = None) -> str:
     if isinstance(data, str):
         return data
+    if command in ("ls", "tree", "search") and isinstance(data, list):
+        return _human_media_list([x for x in data if isinstance(x, dict)])
+    if command == "quota" and isinstance(data, dict):
+        return _human_quota(data)
+    if command == "du" and isinstance(data, dict):
+        return _human_du(data)
+    if command == "labels" and isinstance(data, list):
+        return _human_labels([x for x in data if isinstance(x, dict)])
+    if command == "sync" and isinstance(data, dict):
+        return _human_sync(data)
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 __all__ = [
     "BatchItem",
     "ItemStatus",
+    "format_bytes",
     "success_envelope",
     "error_envelope",
     "batch_envelope",

@@ -12,13 +12,15 @@ from __future__ import annotations
 import enum
 import os
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .api.auth import AuthApi
 from .api.client import SapiClient
 from .api.folders import FoldersApi
+from .api.labels import LabelsApi
 from .api.media import MediaApi
-from .api.models import Account, MediaItem, Plan, Quota
+from .api.models import Account, DiskUsage, Label, MediaItem, Plan, Quota
 from .api.quota import QuotaApi
 from .api.share import ShareApi
 from .api.trash import TrashApi
@@ -93,6 +95,38 @@ def _unique_name(name: str, exists: Callable[[str], bool], *, max_attempts: int 
     )
 
 
+_VALID_LS_TYPES = frozenset({"folder", "file", "picture", "video", "audio"})
+_VALID_MEDIA_TYPES = frozenset({"file", "picture", "video", "audio"})
+_VALID_SORT_KEYS = frozenset({"name", "size", "date"})
+MAX_CONCURRENT_JOBS = 8
+
+
+def _validate_jobs(jobs: int) -> int:
+    if jobs < 1 or jobs > MAX_CONCURRENT_JOBS:
+        raise UsageError(f"--jobs must be between 1 and {MAX_CONCURRENT_JOBS} (got {jobs})")
+    return jobs
+
+
+def _sort_entries(entries: list[MediaItem], *, sort: str | None, reverse: bool) -> list[MediaItem]:
+    if sort is None:
+        return list(reversed(entries)) if reverse else entries
+    if sort == "name":
+        return sorted(entries, key=lambda e: (e.name or e.id).casefold(), reverse=reverse)
+    if sort == "size":
+        return sorted(
+            entries,
+            key=lambda e: (e.size if e.size is not None else -1, (e.name or e.id).casefold()),
+            reverse=reverse,
+        )
+    if sort == "date":
+        return sorted(
+            entries,
+            key=lambda e: (e.date if e.date is not None else -1, (e.name or e.id).casefold()),
+            reverse=reverse,
+        )
+    raise UsageError(f"invalid sort key {sort!r} (expected one of: name, size, date)")
+
+
 class O2CloudService:
     """High-level operations over the injected SAPI client."""
 
@@ -109,6 +143,7 @@ class O2CloudService:
         self.auth = AuthApi(self._client)
         self.media = MediaApi(self._client)
         self.folders = FoldersApi(self._client)
+        self.labels = LabelsApi(self._client)
         self.quota = QuotaApi(self._client)
         self.share = ShareApi(self._client)
         self.trash = TrashApi(self._client)
@@ -127,33 +162,133 @@ class O2CloudService:
     def whoami(self) -> Account:
         return self.auth.whoami()
 
+    def media_counts(self) -> dict[str, int]:
+        """Return per-mediatype item counts (confirmed live ``action=count``)."""
+        counts: dict[str, int] = {}
+        for mtype in ("file", "picture", "video", "audio"):
+            counts[mtype] = self.media.count(mediatype=mtype)
+        counts["total"] = sum(counts.values())
+        return counts
+
+    def list_labels(self, *, shared_items: bool = True) -> list[Label]:
+        """List remote albums / labels via ``POST /sapi/label?action=get``."""
+        return self.labels.list(shared_items=shared_items)
+
+    def du(self, remote: str = "/", *, max_depth: int | None = None) -> DiskUsage:
+        """Compute recursive storage usage for *remote* (total, by type, per subfolder)."""
+        if max_depth is not None and max_depth < 1:
+            raise UsageError("--max-depth must be >= 1")
+        norm = normalize_remote(remote)
+        entries = self.tree(norm, detail=True)
+        prefix = norm.rstrip("/")
+        depth_limit = max_depth if max_depth is not None else 1
+
+        total_bytes = 0
+        file_count = 0
+        folder_count = 0
+        by_type: dict[str, dict[str, int]] = {}
+        folder_totals: dict[str, dict[str, int]] = {}
+
+        for entry in entries:
+            full = entry.path or remote_join(norm, entry.name or entry.id)
+            rel = (
+                full[len(prefix) + 1 :]
+                if prefix and full.startswith(prefix + "/")
+                else full.lstrip("/")
+            )
+            parts = [p for p in rel.split("/") if p]
+            if entry.mediatype == "folder":
+                folder_count += 1
+                if parts:
+                    folder_totals.setdefault("/".join(parts), {"bytes": 0, "files": 0})
+                continue
+
+            size = entry.size or 0
+            total_bytes += size
+            file_count += 1
+            mtype = entry.mediatype or "file"
+            bucket = by_type.setdefault(mtype, {"count": 0, "bytes": 0})
+            bucket["count"] += 1
+            bucket["bytes"] += size
+
+            # Roll up into every ancestor subfolder under *norm*.
+            for idx in range(1, len(parts)):
+                sub = "/".join(parts[:idx])
+                agg = folder_totals.setdefault(sub, {"bytes": 0, "files": 0})
+                agg["bytes"] += size
+                agg["files"] += 1
+
+        children: list[dict[str, object]] = [
+            {
+                "path": remote_join(norm, sub),
+                "bytes": stats["bytes"],
+                "files": stats["files"],
+            }
+            for sub, stats in sorted(
+                (
+                    (sub, stats)
+                    for sub, stats in folder_totals.items()
+                    if len(sub.split("/")) <= depth_limit
+                ),
+                key=lambda kv: (-kv[1]["bytes"], remote_join(norm, kv[0])),
+            )
+        ]
+
+        return DiskUsage(
+            path=norm,
+            total_bytes=total_bytes,
+            files=file_count,
+            folders=folder_count,
+            by_type=dict(sorted(by_type.items())),
+            children=children,
+        )
+
     # --- listing ----------------------------------------------------------
-    def list_dir(self, remote: str, *, detail: bool = True) -> list[MediaItem]:
+    def list_dir(
+        self,
+        remote: str,
+        *,
+        detail: bool = True,
+        sort: str | None = None,
+        reverse: bool = False,
+        mediatype: str | None = None,
+    ) -> list[MediaItem]:
         """List the entries of a remote folder (folders + media).
 
         The base media listing is *sparse* (id only, no name). With ``detail`` (the
         default) files are enriched with their name/size via a batch detail call so
         ``ls`` shows filenames; pass ``detail=False`` for the faster raw listing.
         """
+        if sort is not None and sort not in _VALID_SORT_KEYS:
+            raise UsageError(f"invalid --sort value {sort!r} (choose from: name, size, date)")
+        if mediatype is not None and mediatype not in _VALID_LS_TYPES:
+            raise UsageError(
+                f"invalid --type value {mediatype!r} "
+                "(choose from: folder, file, picture, video, audio)"
+            )
         folder_id = self.resolver.resolve_folder(remote)
         # Subfolders surface as folder-typed pseudo media items so ``ls`` shows
         # a unified listing (name + kind), while files come from the media list.
         entries: list[MediaItem] = []
-        for folder in self.folders.list(parent_id=folder_id):
-            entries.append(
-                MediaItem(
-                    id=folder.id,
-                    name=folder.name,
-                    mediatype="folder",
-                    folder_id=folder_id,
-                    date=folder.date,
+        if mediatype is None or mediatype == "folder":
+            for folder in self.folders.list(parent_id=folder_id):
+                entries.append(
+                    MediaItem(
+                        id=folder.id,
+                        name=folder.name,
+                        mediatype="folder",
+                        folder_id=folder_id,
+                        date=folder.date,
+                    )
                 )
-            )
-        media_items = self.media.list_all(folder_id=folder_id)
-        if detail:
-            self._enrich_media(media_items)
-        entries.extend(media_items)
-        return entries
+        if mediatype != "folder":
+            media_items = self.media.list_all(folder_id=folder_id)
+            if mediatype is not None:
+                media_items = [m for m in media_items if m.mediatype == mediatype]
+            if detail:
+                self._enrich_media(media_items)
+            entries.extend(media_items)
+        return _sort_entries(entries, sort=sort, reverse=reverse)
 
     def _enrich_media(self, items: list[MediaItem]) -> None:
         """Fill name/size/url/etag on sparse media items via batch detail."""
@@ -175,16 +310,26 @@ class O2CloudService:
                 parent_id = created.id
         return parent_id
 
-    def tree(self, remote: str, *, detail: bool = True) -> list[MediaItem]:
+    def tree(
+        self,
+        remote: str,
+        *,
+        detail: bool = True,
+        max_depth: int | None = None,
+    ) -> list[MediaItem]:
         """Recursively list a remote folder (folders expanded depth-first).
 
         Tracks visited folder ids so a backend that ignores ``parent_id`` and
-        returns root folders again cannot trigger infinite recursion.
+        returns root folders again cannot trigger infinite recursion. When
+        *max_depth* is provided (``>= 1``), stops recursing beyond that depth
+        (``1`` returns only immediate children).
         """
+        if max_depth is not None and max_depth < 1:
+            raise UsageError("--max-depth must be >= 1")
         out: list[MediaItem] = []
         start_id = self.resolver.resolve_folder(remote)
         visited: set[str] = {start_id} if start_id is not None else set()
-        self._walk(remote, out, detail=detail, visited=visited)
+        self._walk(remote, out, detail=detail, visited=visited, depth=1, max_depth=max_depth)
         return out
 
     def _walk(
@@ -194,6 +339,8 @@ class O2CloudService:
         *,
         detail: bool = True,
         visited: set[str],
+        depth: int = 1,
+        max_depth: int | None = None,
     ) -> None:
         for entry in self.list_dir(remote, detail=detail):
             entry.path = remote_join(remote, entry.name or entry.id)
@@ -207,7 +354,15 @@ class O2CloudService:
                     continue
                 visited.add(entry.id)
                 out.append(entry)
-                self._walk(entry.path, out, detail=detail, visited=visited)
+                if max_depth is None or depth < max_depth:
+                    self._walk(
+                        entry.path,
+                        out,
+                        detail=detail,
+                        visited=visited,
+                        depth=depth + 1,
+                        max_depth=max_depth,
+                    )
             else:
                 out.append(entry)
 
@@ -239,9 +394,11 @@ class O2CloudService:
         *,
         policy: ConflictPolicy,
         recursive: bool = False,
+        jobs: int = 1,
         on_file_progress: FileProgressFactory | None = None,
     ) -> list[BatchItem]:
         """Upload one or more local files (or directories with ``recursive=True``)."""
+        _validate_jobs(jobs)
         items: list[BatchItem] = []
         valid_sources: list[Path] = []
         for source in sources:
@@ -270,37 +427,70 @@ class O2CloudService:
             items.extend(BatchItem.failed(str(s), exc) for s in valid_sources)
             return items
 
-        for source in valid_sources:
-            if source.is_dir():
-                items.extend(
-                    self._upload_dir(
+        if jobs == 1:
+            for source in valid_sources:
+                if source.is_dir():
+                    items.extend(
+                        self._upload_dir(
+                            source,
+                            remote_dest,
+                            policy,
+                            jobs=1,
+                            on_file_progress=on_file_progress,
+                        )
+                    )
+                    continue
+                items.append(
+                    self._upload_one(
                         source,
                         remote_dest,
+                        folder_id,
                         policy,
                         on_file_progress=on_file_progress,
                     )
                 )
-                continue
-            items.append(
-                self._upload_one(
-                    source,
-                    remote_dest,
-                    folder_id,
+            return items
+
+        # Concurrent path (jobs > 1): pre-create remote folders sequentially so sibling
+        # uploads never race on mkdir, then execute file transfers in a bounded pool.
+        plan_slots: list[BatchItem | tuple[Path, str, str | None]] = []
+        for source in valid_sources:
+            if source.is_dir():
+                plan_slots.extend(self._prepare_upload_dir(source, remote_dest))
+            else:
+                plan_slots.append((source, remote_dest, folder_id))
+
+        pending_indices = [
+            idx for idx, slot in enumerate(plan_slots) if not isinstance(slot, BatchItem)
+        ]
+        if pending_indices:
+
+            def _run_upload(slot: tuple[Path, str, str | None]) -> BatchItem:
+                src, dest_dir, fid = slot
+                return self._upload_one(
+                    src,
+                    dest_dir,
+                    fid,
                     policy,
                     on_file_progress=on_file_progress,
                 )
-            )
+
+            tasks = [plan_slots[idx] for idx in pending_indices]
+            assert all(isinstance(t, tuple) for t in tasks)
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                results = list(pool.map(_run_upload, [t for t in tasks if isinstance(t, tuple)]))
+            for idx, res in zip(pending_indices, results, strict=True):
+                plan_slots[idx] = res
+
+        items.extend(slot for slot in plan_slots if isinstance(slot, BatchItem))
         return items
 
-    def _upload_dir(
+    def _prepare_upload_dir(
         self,
         source_dir: Path,
         remote_dest: str,
-        policy: ConflictPolicy,
-        *,
-        on_file_progress: FileProgressFactory | None = None,
-    ) -> list[BatchItem]:
-        """Recursively upload *source_dir* under *remote_dest*."""
+    ) -> list[BatchItem | tuple[Path, str, str | None]]:
+        """Ensure all remote subdirectories exist and return upload task slots."""
         root_remote = remote_join(remote_dest, source_dir.name)
         try:
             root_folder_id = self.ensure_folder(root_remote)
@@ -312,7 +502,7 @@ class O2CloudService:
             return [BatchItem.ok(str(source_dir), message=f"created empty dir → {root_remote}")]
 
         folder_cache: dict[str, str | None] = {root_remote: root_folder_id}
-        items: list[BatchItem] = []
+        slots: list[BatchItem | tuple[Path, str, str | None]] = []
         for file_path in files:
             rel_parent = file_path.relative_to(source_dir).parent.as_posix()
             target_remote = (
@@ -322,17 +512,37 @@ class O2CloudService:
                 try:
                     folder_cache[target_remote] = self.ensure_folder(target_remote)
                 except O2CloudError as exc:
-                    items.append(BatchItem.failed(str(file_path), exc))
+                    slots.append(BatchItem.failed(str(file_path), exc))
                     continue
-            items.append(
-                self._upload_one(
-                    file_path,
-                    target_remote,
-                    folder_cache[target_remote],
-                    policy,
-                    on_file_progress=on_file_progress,
+            slots.append((file_path, target_remote, folder_cache[target_remote]))
+        return slots
+
+    def _upload_dir(
+        self,
+        source_dir: Path,
+        remote_dest: str,
+        policy: ConflictPolicy,
+        *,
+        jobs: int = 1,
+        on_file_progress: FileProgressFactory | None = None,
+    ) -> list[BatchItem]:
+        """Recursively upload *source_dir* under *remote_dest*."""
+        slots = self._prepare_upload_dir(source_dir, remote_dest)
+        items: list[BatchItem] = []
+        for slot in slots:
+            if isinstance(slot, BatchItem):
+                items.append(slot)
+            else:
+                file_path, target_remote, fid = slot
+                items.append(
+                    self._upload_one(
+                        file_path,
+                        target_remote,
+                        fid,
+                        policy,
+                        on_file_progress=on_file_progress,
+                    )
                 )
-            )
         return items
 
     def _upload_one(
@@ -389,22 +599,363 @@ class O2CloudService:
         local_dest: Path,
         *,
         policy: ConflictPolicy,
+        recursive: bool = False,
         resume: bool = False,
+        jobs: int = 1,
         on_file_progress: FileProgressFactory | None = None,
     ) -> list[BatchItem]:
-        """Download one or more remote items to a local destination."""
+        """Download one or more remote files (or directories with ``recursive=True``)."""
+        _validate_jobs(jobs)
         items: list[BatchItem] = []
+        multi = len(remotes) > 1
+        single_remotes: list[tuple[int, str]] = []
+        slots: list[BatchItem | list[BatchItem] | None] = []
+
         for remote in remotes:
-            items.append(
-                self._download_one(
-                    remote,
-                    local_dest,
-                    policy,
-                    resume=resume,
-                    on_file_progress=on_file_progress,
+            norm = normalize_remote(remote)
+            if norm == "/":
+                if not recursive:
+                    slots.append(
+                        BatchItem.failed(
+                            remote,
+                            UsageError(
+                                f"{remote} is a remote folder "
+                                "(pass --recursive / -r to download directories)"
+                            ),
+                        )
+                    )
+                    continue
+                slots.append(
+                    self._download_dir(
+                        norm,
+                        local_dest,
+                        policy,
+                        multi=multi,
+                        resume=resume,
+                        jobs=jobs,
+                        on_file_progress=on_file_progress,
+                    )
                 )
-            )
+                continue
+
+            if recursive and self._folder_exists(norm):
+                slots.append(
+                    self._download_dir(
+                        norm,
+                        local_dest,
+                        policy,
+                        multi=multi,
+                        resume=resume,
+                        jobs=jobs,
+                        on_file_progress=on_file_progress,
+                    )
+                )
+                continue
+
+            if jobs > 1:
+                single_remotes.append((len(slots), remote))
+                slots.append(None)
+            else:
+                slots.append(
+                    self._download_single_checked(
+                        remote,
+                        local_dest,
+                        policy,
+                        recursive=recursive,
+                        resume=resume,
+                        on_file_progress=on_file_progress,
+                    )
+                )
+
+        if single_remotes:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                results = list(
+                    pool.map(
+                        lambda rem: self._download_single_checked(
+                            rem,
+                            local_dest,
+                            policy,
+                            recursive=recursive,
+                            resume=resume,
+                            on_file_progress=on_file_progress,
+                        ),
+                        [rem for _, rem in single_remotes],
+                    )
+                )
+            for (idx, _), res in zip(single_remotes, results, strict=True):
+                slots[idx] = res
+
+        for slot in slots:
+            if isinstance(slot, list):
+                items.extend(slot)
+            elif isinstance(slot, BatchItem):
+                items.append(slot)
         return items
+
+    def _download_single_checked(
+        self,
+        remote: str,
+        local_dest: Path,
+        policy: ConflictPolicy,
+        *,
+        recursive: bool,
+        resume: bool,
+        on_file_progress: FileProgressFactory | None,
+    ) -> BatchItem:
+        norm = normalize_remote(remote)
+        outcome = self._download_one(
+            remote,
+            local_dest,
+            policy,
+            resume=resume,
+            on_file_progress=on_file_progress,
+        )
+        if (
+            not recursive
+            and outcome.status == "failed"
+            and outcome.code == "not_found"
+            and self._safe_folder_exists(norm)
+        ):
+            return BatchItem.failed(
+                remote,
+                UsageError(
+                    f"{remote} is a remote folder (pass --recursive / -r to download directories)"
+                ),
+            )
+        return outcome
+
+    def _download_dir(
+        self,
+        remote_dir: str,
+        local_dest: Path,
+        policy: ConflictPolicy,
+        *,
+        multi: bool = False,
+        resume: bool = False,
+        jobs: int = 1,
+        on_file_progress: FileProgressFactory | None = None,
+    ) -> list[BatchItem]:
+        """Recursively download *remote_dir* into *local_dest* preserving layout."""
+        if local_dest.exists() and not local_dest.is_dir():
+            return [
+                BatchItem.failed(
+                    remote_dir,
+                    UsageError(f"destination {local_dest} is a file, not a directory"),
+                )
+            ]
+
+        if remote_dir == "/":
+            target_root = local_dest
+        elif local_dest.exists() or multi:
+            folder_name = os.path.basename(remote_basename(remote_dir))
+            if folder_name in ("", ".", ".."):
+                return [
+                    BatchItem.failed(
+                        remote_dir,
+                        UsageError("refusing to write outside the destination directory"),
+                    )
+                ]
+            target_root = local_dest / folder_name
+        else:
+            target_root = local_dest
+
+        try:
+            entries = self.tree(remote_dir, detail=True)
+        except O2CloudError as exc:
+            return [BatchItem.failed(remote_dir, exc)]
+
+        try:
+            target_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return [
+                BatchItem.failed(
+                    remote_dir, UsageError(f"cannot create local directory {target_root}: {exc}")
+                )
+            ]
+
+        resolved_root = target_root.resolve()
+        prefix = remote_dir.rstrip("/")
+        files: list[tuple[str, MediaItem]] = []
+        items: list[BatchItem] = []
+
+        for entry in entries:
+            full_path = entry.path or remote_join(remote_dir, entry.name or entry.id)
+            if prefix:
+                if not full_path.startswith(prefix + "/"):
+                    items.append(
+                        BatchItem.failed(
+                            full_path,
+                            UsageError("refusing to write outside the destination directory"),
+                        )
+                    )
+                    continue
+                rel = full_path[len(prefix) + 1 :]
+            else:
+                rel = full_path.lstrip("/")
+            if not rel:
+                continue
+            rel_parts = [p for p in rel.split("/") if p]
+            if any(p in (".", "..") for p in rel_parts):
+                items.append(
+                    BatchItem.failed(
+                        full_path,
+                        UsageError("refusing to write outside the destination directory"),
+                    )
+                )
+                continue
+            if entry.mediatype == "folder":
+                sub_dir = (resolved_root / Path(*rel_parts)).resolve()
+                if not sub_dir.is_relative_to(resolved_root):
+                    items.append(
+                        BatchItem.failed(
+                            full_path,
+                            UsageError("refusing to write outside the destination directory"),
+                        )
+                    )
+                    continue
+                try:
+                    sub_dir.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    items.append(
+                        BatchItem.failed(
+                            full_path, UsageError(f"cannot create local directory {sub_dir}: {exc}")
+                        )
+                    )
+            else:
+                files.append((full_path, entry))
+
+        if not files and not items:
+            return [
+                BatchItem.ok(
+                    remote_dir,
+                    message=f"downloaded empty dir → {target_root}",
+                    path=str(target_root),
+                )
+            ]
+
+        file_tasks: list[tuple[str, MediaItem, Path, str]] = []
+        for full_path, entry in files:
+            rel = (
+                full_path[len(prefix) + 1 :]
+                if prefix and full_path.startswith(prefix + "/")
+                else full_path.lstrip("/")
+            )
+            rel_parts = [p for p in rel.split("/") if p]
+            raw_name = entry.name or rel_parts[-1]
+            safe_name = os.path.basename(raw_name)
+            if safe_name in ("", ".", ".."):
+                safe_name = entry.id
+            parent_parts = rel_parts[:-1]
+            dest = (resolved_root / Path(*parent_parts) / safe_name).resolve()
+            if not dest.is_relative_to(resolved_root):
+                items.append(
+                    BatchItem.failed(
+                        full_path,
+                        UsageError("refusing to write outside the destination directory"),
+                    )
+                )
+                continue
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                items.append(
+                    BatchItem.failed(
+                        full_path, UsageError(f"cannot create local directory {dest.parent}: {exc}")
+                    )
+                )
+                continue
+            file_tasks.append((full_path, entry, dest, safe_name))
+
+        if jobs > 1 and len(file_tasks) > 1:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                items.extend(
+                    pool.map(
+                        lambda task: self._download_resolved_item(
+                            task[0],
+                            task[1],
+                            task[2],
+                            task[3],
+                            policy,
+                            resume=resume,
+                            on_file_progress=on_file_progress,
+                        ),
+                        file_tasks,
+                    )
+                )
+        else:
+            for full_path, entry, dest, safe_name in file_tasks:
+                items.append(
+                    self._download_resolved_item(
+                        full_path,
+                        entry,
+                        dest,
+                        safe_name,
+                        policy,
+                        resume=resume,
+                        on_file_progress=on_file_progress,
+                    )
+                )
+        return items
+
+    def _download_resolved_item(
+        self,
+        remote_label: str,
+        item: MediaItem,
+        dest: Path,
+        name: str,
+        policy: ConflictPolicy,
+        *,
+        resume: bool = False,
+        on_file_progress: FileProgressFactory | None = None,
+    ) -> BatchItem:
+        detail = item
+        if not detail.url:
+            try:
+                detail = self.media.get(item.id, mediatype=item.mediatype or "file")
+            except O2CloudError as exc:
+                return BatchItem.failed(remote_label, exc)
+        if not detail.url:
+            return BatchItem.failed(
+                remote_label, ServerError("media detail returned no download url")
+            )
+
+        if dest.exists():
+            resolved = self._resolve_conflict(
+                str(dest),
+                name,
+                policy,
+                exists=lambda cand: dest.with_name(cand).exists(),
+            )
+            if isinstance(resolved, BatchItem):
+                return resolved
+            dest = dest.with_name(resolved)
+        try:
+            cb = on_file_progress(f"↓ {name}", detail.size) if on_file_progress else None
+            written = self._client.stream_download_url(
+                detail.url,
+                dest,
+                resume=resume,
+                etag=detail.etag,
+                on_progress=cb,
+            )
+        except O2CloudError as exc:
+            return BatchItem.failed(remote_label, exc)
+        except OSError as exc:
+            return BatchItem.failed(
+                remote_label, UsageError(f"cannot write local file {dest}: {exc}")
+            )
+        return BatchItem.ok(
+            remote_label,
+            message=f"downloaded → {dest}",
+            path=str(dest),
+            bytes=written,
+        )
+
+    def _safe_folder_exists(self, remote_path: str) -> bool:
+        try:
+            return self._folder_exists(remote_path)
+        except O2CloudError:
+            return False
 
     def _download_one(
         self,
@@ -509,7 +1060,10 @@ class O2CloudService:
         )
 
     # --- single-item mutations -------------------------------------------
-    def mkdir(self, remote: str) -> None:
+    def mkdir(self, remote: str, *, parents: bool = False) -> None:
+        if parents:
+            self.ensure_folder(remote)
+            return
         norm = normalize_remote(remote)
         parent = remote_parent(norm)
         name = remote_basename(norm)
@@ -640,8 +1194,27 @@ class O2CloudService:
         item = self.resolver.resolve_item(norm)
         self.media.delete(item.id, permanent=permanent, mediatype=item.mediatype or "file")
 
-    def search(self, query: str) -> list[MediaItem]:
-        return list(self.media.search(query))
+    def search(
+        self,
+        query: str,
+        *,
+        folder: str | None = None,
+        mediatype: str | None = None,
+        use_glob: bool = False,
+    ) -> list[MediaItem]:
+        if mediatype is not None and mediatype not in _VALID_MEDIA_TYPES:
+            raise UsageError(
+                f"invalid --type value {mediatype!r} (choose from: file, picture, video, audio)"
+            )
+        folder_id = self.resolver.resolve_folder(folder) if folder is not None else None
+        return list(
+            self.media.search(
+                query,
+                folder_id=folder_id,
+                mediatype=mediatype,
+                use_glob=use_glob,
+            )
+        )
 
     def close(self) -> None:
         self._client.close()

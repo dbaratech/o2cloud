@@ -12,11 +12,16 @@ from pathlib import Path
 
 import typer
 
-from ..errors import ConflictError, PartialBatchError, UsageError
+from ..errors import ConflictError, NotFoundError, PartialBatchError, UsageError
 from ..progress import make_transfer_progress
 from ..service import O2CloudService
 from ..state import emit_fail
-from ..sync import ConflictResolution, SyncDirection, SyncEngine
+from ..sync import (
+    ConflictResolution,
+    SyncDirection,
+    SyncEngine,
+    load_ignore_patterns,
+)
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
 from ._run import run
 
@@ -40,6 +45,23 @@ def sync(
     prefer_remote: bool = typer.Option(
         False, "--prefer-remote", help="Resolve conflicts to remote."
     ),
+    exclude: list[str] | None = typer.Option(
+        None,
+        "--exclude",
+        "-x",
+        help="Exclude matching relative paths or names (glob; repeatable).",
+    ),
+    ignore_file: Path | None = typer.Option(
+        None,
+        "--ignore-file",
+        help="Read additional exclude patterns from a file (defaults to <local>/.o2cloudignore).",
+    ),
+    no_ignore_file: bool = typer.Option(
+        False,
+        "--no-ignore-file",
+        help="Do not auto-load <local>/.o2cloudignore.",
+    ),
+    jobs: int = typer.Option(1, "--jobs", "-j", help="Concurrent sync actions (1-8; default: 1)."),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -56,6 +78,25 @@ def sync(
             "sync",
             UsageError("--prefer-local and --prefer-remote are mutually exclusive"),
         )
+    if ignore_file is not None and no_ignore_file:
+        emit_fail(
+            state,
+            "sync",
+            UsageError("--ignore-file and --no-ignore-file are mutually exclusive"),
+        )
+
+    patterns: list[str] = []
+    if ignore_file is not None:
+        if not ignore_file.is_file():
+            emit_fail(state, "sync", NotFoundError(f"ignore file not found: {ignore_file}"))
+        patterns.extend(load_ignore_patterns(ignore_file))
+    elif not no_ignore_file:
+        default_ignore = local / ".o2cloudignore"
+        if default_ignore.is_file():
+            patterns.extend(load_ignore_patterns(default_ignore))
+    if exclude:
+        patterns.extend(exclude)
+
     direction = _DIRECTIONS[modes[0]] if modes else SyncDirection.TWO_WAY
     if prefer_local:
         resolution = ConflictResolution.PREFER_LOCAL
@@ -74,6 +115,8 @@ def sync(
                 delete=delete,
                 dry_run=dry_run,
                 resolution=resolution,
+                exclude=patterns,
+                jobs=jobs,
                 on_file_progress=progress.track,
             )
         result = plan.to_dict()

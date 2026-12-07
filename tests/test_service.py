@@ -613,3 +613,326 @@ def test_remove_deletes_folder_or_file_and_rejects_root() -> None:
     assert file_post.calls.last.request.url.params["action"] == "delete"
     assert file_post.calls.last.request.url.params["softdelete"] == "true"
     svc.close()
+
+
+@respx.mock
+def test_download_folder_requires_recursive_flag(tmp_path: Path) -> None:
+    _mock_root([{"id": 10, "name": "Photos", "parentid": ROOT_ID}])
+    respx.get(f"{SAPI}/media").mock(return_value=_ok({"media": [], "more": False}))
+
+    svc = _service()
+    items = svc.download(["/Photos", "/"], tmp_path, policy=ConflictPolicy.FAIL, recursive=False)
+    svc.close()
+
+    assert len(items) == 2
+    assert all(it.status == "failed" and it.code == "usage" for it in items)
+    assert "--recursive" in (items[0].message or "")
+    assert "--recursive" in (items[1].message or "")
+
+
+@respx.mock
+def test_download_recursive_preserves_hierarchy_and_policies(tmp_path: Path) -> None:
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=_ok({"folders": [{"id": ROOT_ID, "name": "/", "magic": True}]})
+    )
+
+    def _folder_list(request: httpx.Request) -> httpx.Response:
+        pid = request.url.params.get("parentid")
+        if pid == str(ROOT_ID):
+            return _ok({"folders": [{"id": 10, "name": "Photos", "parentid": ROOT_ID}]})
+        if pid == "10":
+            return _ok({"folders": [{"id": 11, "name": "2026", "parentid": 10}]})
+        return _ok({"folders": []})
+
+    respx.get(f"{SAPI}/media/folder").mock(side_effect=_folder_list)
+
+    def _media_list(request: httpx.Request) -> httpx.Response:
+        fid = request.url.params.get("folderid")
+        if fid == "10":
+            return _ok({"media": [{"id": "p1", "mediatype": "picture"}], "more": False})
+        if fid == "11":
+            return _ok({"media": [{"id": "p2", "mediatype": "picture"}], "more": False})
+        return _ok({"media": [], "more": False})
+
+    respx.get(f"{SAPI}/media").mock(side_effect=_media_list)
+
+    def _pic_detail(request: httpx.Request) -> httpx.Response:
+        ids = json.loads(request.content)["data"]["ids"]
+        catalog = {
+            "p1": {
+                "id": "p1",
+                "name": "cover.jpg",
+                "size": 5,
+                "etag": "e1",
+                "mediatype": "picture",
+                "url": "/sapi/download/file?action=get&k=p1",
+            },
+            "p2": {
+                "id": "p2",
+                "name": "trip.jpg",
+                "size": 4,
+                "etag": "e2",
+                "mediatype": "picture",
+                "url": "/sapi/download/file?action=get&k=p2",
+            },
+        }
+        return _ok({"pictures": [catalog[i] for i in ids if i in catalog]})
+
+    respx.post(f"{SAPI}/media/picture").mock(side_effect=_pic_detail)
+    respx.get("https://cloud.o2online.es/sapi/download/file?action=get&k=p1").mock(
+        return_value=httpx.Response(200, content=b"COVER")
+    )
+    respx.get("https://cloud.o2online.es/sapi/download/file?action=get&k=p2").mock(
+        return_value=httpx.Response(200, content=b"TRIP")
+    )
+
+    out_dir = tmp_path / "dest"
+    out_dir.mkdir()
+    svc = _service()
+    items = svc.download(["/Photos"], out_dir, policy=ConflictPolicy.FAIL, recursive=True)
+    assert [it.status for it in items] == ["ok", "ok"]
+    assert (out_dir / "Photos" / "cover.jpg").read_bytes() == b"COVER"
+    assert (out_dir / "Photos" / "2026" / "trip.jpg").read_bytes() == b"TRIP"
+
+    # Second pass with --skip leaves existing files untouched and reports skipped.
+    skipped = svc.download(["/Photos"], out_dir, policy=ConflictPolicy.SKIP, recursive=True)
+    assert [it.status for it in skipped] == ["skipped", "skipped"]
+
+    # Second pass with --rename writes suffixed copies alongside originals.
+    renamed = svc.download(["/Photos"], out_dir, policy=ConflictPolicy.RENAME, recursive=True)
+    assert [it.status for it in renamed] == ["ok", "ok"]
+    assert (out_dir / "Photos" / "cover (1).jpg").read_bytes() == b"COVER"
+    assert (out_dir / "Photos" / "2026" / "trip (1).jpg").read_bytes() == b"TRIP"
+    svc.close()
+
+
+@respx.mock
+def test_download_recursive_empty_dir_file_dest_and_traversal_guard(tmp_path: Path) -> None:
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=_ok({"folders": [{"id": ROOT_ID, "name": "/", "magic": True}]})
+    )
+
+    def _folder_list(request: httpx.Request) -> httpx.Response:
+        pid = request.url.params.get("parentid")
+        if pid == str(ROOT_ID):
+            return _ok(
+                {
+                    "folders": [
+                        {"id": 20, "name": "Empty", "parentid": ROOT_ID},
+                        {"id": 21, "name": "Unsafe", "parentid": ROOT_ID},
+                    ]
+                }
+            )
+        return _ok({"folders": []})
+
+    respx.get(f"{SAPI}/media/folder").mock(side_effect=_folder_list)
+
+    def _media_list(request: httpx.Request) -> httpx.Response:
+        fid = request.url.params.get("folderid")
+        if fid == "21":
+            return _ok({"media": [{"id": "bad1", "mediatype": "file"}], "more": False})
+        return _ok({"media": [], "more": False})
+
+    respx.get(f"{SAPI}/media").mock(side_effect=_media_list)
+    respx.post(f"{SAPI}/media/file").mock(
+        return_value=_ok(
+            {
+                "files": [
+                    {
+                        "id": "bad1",
+                        "name": "../../escape.txt",
+                        "size": 3,
+                        "mediatype": "file",
+                        "url": "/sapi/download/file?action=get&k=bad",
+                    }
+                ]
+            }
+        )
+    )
+
+    svc = _service()
+    # Destination is an existing regular file -> UsageError.
+    existing_file = tmp_path / "already.txt"
+    existing_file.write_text("x", encoding="utf-8")
+    bad_dest = svc.download(["/Empty"], existing_file, policy=ConflictPolicy.FAIL, recursive=True)
+    assert bad_dest[0].status == "failed" and bad_dest[0].code == "usage"
+
+    # Empty remote directory creates local directory and reports ok.
+    target = tmp_path / "new-empty"
+    empty_res = svc.download(["/Empty"], target, policy=ConflictPolicy.FAIL, recursive=True)
+    assert empty_res[0].status == "ok"
+    assert target.is_dir()
+
+    # Path traversal item inside remote folder is refused cleanly.
+    jail = tmp_path / "jail"
+    jail.mkdir()
+    trav = svc.download(["/Unsafe"], jail, policy=ConflictPolicy.FAIL, recursive=True)
+    assert trav[0].status == "failed" and trav[0].code == "usage"
+    assert not (tmp_path / "escape.txt").exists()
+    svc.close()
+
+
+@respx.mock
+def test_mkdir_parents_creates_intermediate_folders() -> None:
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=_ok({"folders": [{"id": ROOT_ID, "name": "/", "magic": True}]})
+    )
+    children: dict[str, list[dict]] = {str(ROOT_ID): []}
+    next_id = [100]
+
+    def _list(request: httpx.Request) -> httpx.Response:
+        pid = request.url.params.get("parentid", str(ROOT_ID))
+        return _ok({"folders": children.get(pid, [])})
+
+    def _save(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)["data"]
+        fid = next_id[0]
+        next_id[0] += 1
+        pid = str(body["parentid"])
+        entry = {"id": fid, "name": body["name"], "parentid": body["parentid"]}
+        children.setdefault(pid, []).append(entry)
+        return _ok({"folder": entry})
+
+    respx.get(f"{SAPI}/media/folder").mock(side_effect=_list)
+    save_route = respx.post(f"{SAPI}/media/folder").mock(side_effect=_save)
+
+    svc = _service()
+    svc.mkdir("/a/b/c", parents=True)
+    svc.close()
+
+    assert [json.loads(c.request.content)["data"]["name"] for c in save_route.calls] == [
+        "a",
+        "b",
+        "c",
+    ]
+
+
+@respx.mock
+def test_tree_max_depth_and_validation() -> None:
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=_ok({"folders": [{"id": ROOT_ID, "name": "/", "magic": True}]})
+    )
+
+    def _folders(request: httpx.Request) -> httpx.Response:
+        pid = request.url.params.get("parentid")
+        if pid == str(ROOT_ID):
+            return _ok({"folders": [{"id": 10, "name": "L1", "parentid": ROOT_ID}]})
+        if pid == "10":
+            return _ok({"folders": [{"id": 20, "name": "L2", "parentid": 10}]})
+        return _ok({"folders": []})
+
+    def _media(request: httpx.Request) -> httpx.Response:
+        fid = request.url.params.get("folderid")
+        if fid == str(ROOT_ID):
+            return _ok({"media": [{"id": "m0", "name": "root.txt", "mediatype": "file"}]})
+        if fid == "10":
+            return _ok({"media": [{"id": "m1", "name": "l1.txt", "mediatype": "file"}]})
+        if fid == "20":
+            return _ok({"media": [{"id": "m2", "name": "l2.txt", "mediatype": "file"}]})
+        return _ok({"media": []})
+
+    respx.get(f"{SAPI}/media/folder").mock(side_effect=_folders)
+    respx.get(f"{SAPI}/media").mock(side_effect=_media)
+
+    svc = _service()
+    with pytest.raises(UsageError):
+        svc.tree("/", detail=False, max_depth=0)
+
+    d1 = svc.tree("/", detail=False, max_depth=1)
+    assert [i.path for i in d1] == ["/L1", "/root.txt"]
+
+    d2 = svc.tree("/", detail=False, max_depth=2)
+    assert [i.path for i in d2] == ["/L1", "/L1/L2", "/L1/l1.txt", "/root.txt"]
+
+    full = svc.tree("/", detail=False)
+    assert [i.path for i in full] == ["/L1", "/L1/L2", "/L1/L2/l2.txt", "/L1/l1.txt", "/root.txt"]
+    svc.close()
+
+
+@respx.mock
+def test_list_dir_sort_reverse_and_type_filter() -> None:
+    _mock_root([{"id": 10, "name": "ZFolder", "parentid": ROOT_ID, "date": 300}])
+    media_route = respx.get(f"{SAPI}/media").mock(
+        return_value=_ok(
+            {
+                "media": [
+                    {"id": "1", "mediatype": "file", "date": 100},
+                    {"id": "2", "mediatype": "picture", "date": 200},
+                ],
+                "more": False,
+            }
+        )
+    )
+    respx.post(f"{SAPI}/media/file").mock(
+        return_value=_ok(
+            {"files": [{"id": "1", "name": "b.txt", "size": 500, "mediatype": "file"}]}
+        )
+    )
+    respx.post(f"{SAPI}/media/picture").mock(
+        return_value=_ok(
+            {"pictures": [{"id": "2", "name": "a.jpg", "size": 50, "mediatype": "picture"}]}
+        )
+    )
+
+    svc = _service()
+    by_name = svc.list_dir("/", sort="name")
+    assert [e.name for e in by_name] == ["a.jpg", "b.txt", "ZFolder"]
+
+    by_size_desc = svc.list_dir("/", sort="size", reverse=True)
+    assert [e.name for e in by_size_desc] == ["b.txt", "a.jpg", "ZFolder"]
+
+    by_date = svc.list_dir("/", sort="date")
+    assert [e.name for e in by_date] == ["b.txt", "a.jpg", "ZFolder"]
+
+    only_pics = svc.list_dir("/", mediatype="picture")
+    assert [e.name for e in only_pics] == ["a.jpg"]
+
+    calls_before = media_route.call_count
+    only_folders = svc.list_dir("/", mediatype="folder")
+    assert [e.name for e in only_folders] == ["ZFolder"]
+    assert media_route.call_count == calls_before  # skipped media listing entirely
+
+    with pytest.raises(UsageError):
+        svc.list_dir("/", sort="invalid")
+    with pytest.raises(UsageError):
+        svc.list_dir("/", mediatype="unknown")
+    svc.close()
+
+
+@respx.mock
+def test_search_scoped_folder_type_and_glob() -> None:
+    respx.get(f"{SAPI}/media/folder/root").mock(
+        return_value=_ok({"folders": [{"id": ROOT_ID, "name": "/", "magic": True}]})
+    )
+    respx.get(f"{SAPI}/media/folder").mock(
+        return_value=_ok({"folders": [{"id": 10, "name": "Docs", "parentid": ROOT_ID}]})
+    )
+    media_route = respx.get(f"{SAPI}/media").mock(
+        return_value=_ok(
+            {
+                "media": [
+                    {"id": "1", "mediatype": "file"},
+                    {"id": "2", "mediatype": "picture"},
+                ],
+                "more": False,
+            }
+        )
+    )
+    respx.post(f"{SAPI}/media/file").mock(
+        return_value=_ok(
+            {"files": [{"id": "1", "name": "Report-2026.PDF", "size": 10, "mediatype": "file"}]}
+        )
+    )
+    pic_route = respx.post(f"{SAPI}/media/picture").mock(
+        return_value=_ok({"pictures": [{"id": "2", "name": "photo.jpg", "mediatype": "picture"}]})
+    )
+
+    svc = _service()
+    hits = svc.search("*.pdf", folder="/Docs", mediatype="file", use_glob=True)
+    assert [h.name for h in hits] == ["Report-2026.PDF"]
+    assert media_route.calls.last.request.url.params.get("folderid") == "10"
+    assert pic_route.call_count == 0  # picture detail skipped when --type file
+
+    with pytest.raises(UsageError):
+        svc.search("x", mediatype="folder")
+    svc.close()

@@ -201,6 +201,7 @@ class SapiClient:
             clock=_clock,
             sleep=_sleep if _sleep is not None else _default_sleep,
         )
+        self._cookie_lock = threading.Lock()
         # HTTP/2 is intentionally OFF: the ``h2`` extra is not a hard dependency,
         # and SAPI is served fine over HTTP/1.1. Flip on once ``httpx[http2]`` is
         # pinned if connection multiplexing becomes worthwhile.
@@ -263,9 +264,11 @@ class SapiClient:
         return pairs
 
     def _apply_session_cookies(self, client: httpx.Client) -> None:
-        """Set the stored session cookies on *client*'s jar (not per-request)."""
-        for name, value in self._session_cookies().items():
-            client.cookies.set(name, value)
+        """Set the stored session cookies on *client*'s jar (thread-safe)."""
+        cookies = self._session_cookies()
+        with self._cookie_lock:
+            for name, value in cookies.items():
+                client.cookies.set(name, value)
 
     # --- envelope handling ------------------------------------------------
     @staticmethod

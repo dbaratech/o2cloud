@@ -200,3 +200,83 @@ def test_emit_batch_human_and_json_both_return_same_code(json_mode) -> None:
     buf = io.StringIO()
     items = [BatchItem.conflict("/a"), BatchItem.ok("/b")]
     assert output.emit_batch("mv", items, json_mode=json_mode, out=buf) == 4
+
+
+def test_format_bytes_and_human_formatters() -> None:
+    assert output.format_bytes(None) == "-"
+    assert output.format_bytes(-1) == "unlimited"
+    assert output.format_bytes(512) == "512 B"
+    assert output.format_bytes(2048) == "2.0 KiB"
+    assert output.format_bytes(3 * 1024 * 1024) == "3.0 MiB"
+
+    buf = io.StringIO()
+    output.emit_success(
+        "ls",
+        [
+            {"id": "1", "name": "Photos", "mediatype": "folder"},
+            {"id": "2", "name": "note.txt", "mediatype": "file", "size": 1024},
+        ],
+        json_mode=False,
+        out=buf,
+    )
+    rendered_ls = buf.getvalue()
+    assert "TYPE" in rendered_ls and "Photos" in rendered_ls and "1.0 KiB" in rendered_ls
+
+    buf_empty = io.StringIO()
+    output.emit_success("ls", [], json_mode=False, out=buf_empty)
+    assert buf_empty.getvalue().strip() == "(empty)"
+
+    buf_q = io.StringIO()
+    output.emit_success(
+        "quota",
+        {
+            "quota": 1024,
+            "used": 512,
+            "free": 512,
+            "softdeleted": 0,
+            "nolimit": False,
+            "counts": {"file": 2, "picture": 1, "video": 0, "audio": 0, "total": 3},
+        },
+        json_mode=False,
+        out=buf_q,
+    )
+    assert "512 B / 1.0 KiB" in buf_q.getvalue()
+    assert "Items: 3" in buf_q.getvalue()
+
+    buf_du = io.StringIO()
+    output.emit_success(
+        "du",
+        {
+            "path": "/",
+            "total_bytes": 2048,
+            "files": 2,
+            "folders": 1,
+            "by_type": {"file": {"count": 2, "bytes": 2048}},
+            "children": [{"path": "/Docs", "bytes": 2048, "files": 2}],
+        },
+        json_mode=False,
+        out=buf_du,
+    )
+    assert "/Docs" in buf_du.getvalue() and "2.0 KiB" in buf_du.getvalue()
+
+    buf_lbl = io.StringIO()
+    output.emit_success(
+        "labels", [{"id": "9", "name": "Trips", "count": 4}], json_mode=False, out=buf_lbl
+    )
+    assert "Trips" in buf_lbl.getvalue()
+
+    buf_sync = io.StringIO()
+    output.emit_success(
+        "sync",
+        {
+            "direction": "up",
+            "dry_run": True,
+            "actions": [{"op": "upload", "path": "a.txt", "reason": "new local"}],
+            "conflicts": 0,
+            "failures": 0,
+        },
+        json_mode=False,
+        out=buf_sync,
+    )
+    assert "sync (up — dry-run)" in buf_sync.getvalue()
+    assert "a.txt" in buf_sync.getvalue()

@@ -124,18 +124,19 @@ command never prompts. Global options are accepted before **or** after the comma
 | Command | Purpose |
 | --- | --- |
 | `login` / `logout` / `whoami` | authenticate, clear the session, show identity |
-| `account` / `quota` | storage usage and plan details |
-| `ls [remote]` / `tree [remote]` | list a folder / recursive listing (`--no-detail` for id-only) |
-| `stat <remote>` | file/folder metadata |
-| `upload <local...> [--to <remote>]` | upload files/dirs; `--to` required when >1 source; `--recursive`, `--force/--skip/--rename` |
-| `download <remote...> [--to <local>]` | download; `--to` required when >1 source; `--resume`, `--force/--skip/--rename` |
-| `mkdir <remote>` | create a folder |
+| `account` / `quota` | storage usage (`--counts` for per-type item counts) and plan details |
+| `ls [remote]` / `tree [remote]` | list a folder (`--sort`, `--reverse`, `--type`) / recursive listing (`--max-depth/-L`, `--no-detail`) |
+| `stat <remote>` / `du [remote]` | file/folder metadata / recursive storage usage breakdown (`--max-depth/-L`) |
+| `upload <local...> [--to <remote>]` | upload files/dirs; `--to` required when >1 source; `--recursive/-r`, `--jobs/-j`, `--force/--skip/--rename` |
+| `download <remote...> [--to <local>]` | download files/dirs; `--to` required when >1 source; `--recursive/-r`, `--resume`, `--jobs/-j`, `--force/--skip/--rename` |
+| `mkdir <remote>` | create a folder (`--parents/-p` for nested paths) |
 | `mv <src> <dst>` / `cp <src> <dst>` | move/rename / copy; `--force/--skip/--rename` |
 | `rm <remote>` | delete (to trash by default; `--permanent`) |
-| `search <query>` | search (best-effort) |
+| `search <query>` | client-side search (`--in <folder>`, `--type`, `--glob/-g`) |
+| `labels` | list remote albums / labels (`--shared/--no-shared`) |
 | `share create/list/revoke` | share-link management |
 | `trash ls/restore/empty` | trash management |
-| `sync <local> <remote>` | directory sync (`--up/--down/--two-way`, `--dry-run`, `--delete`) |
+| `sync <local> <remote>` | directory sync (`--up/--down/--two-way`, `--dry-run`, `--delete`, `--exclude/-x`, `.o2cloudignore`, `--jobs/-j`) |
 | `config get [key]` / `config set <key> <value>` | manage local non-secret config |
 
 ## Using it from an agent or script

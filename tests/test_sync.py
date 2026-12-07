@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
 import pytest
 import respx
+from typer.testing import CliRunner
 
+from o2cloud.api.models import SyncAction
+from o2cloud.cli import app
 from o2cloud.config import AppConfig
 from o2cloud.errors import O2CloudError
 from o2cloud.secrets import SecretStore
@@ -21,6 +25,8 @@ from o2cloud.sync import (
     SyncEngine,
     SyncLock,
     diff,
+    is_excluded,
+    load_ignore_patterns,
     load_manifest,
     local_signature,
     manifest_path,
@@ -380,3 +386,173 @@ def test_sync_run_coalesces_identical_file_into_manifest(tmp_path: Path) -> None
     assert _ops(plan) == {"same.txt": "noop"}
     m = load_manifest(manifest_path(local, "/", profile="default"))
     assert m.entries["same.txt"].remote_id == "s1"
+
+
+def test_is_excluded_patterns_and_ignore_file(tmp_path: Path) -> None:
+    patterns = [
+        "# comment line",
+        "",
+        "*.tmp",
+        ".DS_Store",
+        "./.git",
+        "node_modules/",
+        "docs/*.draft",
+        "a/**/cache/*.log",
+    ]
+    assert is_excluded("foo.tmp", patterns)
+    assert is_excluded("sub/bar.tmp", patterns)
+    assert is_excluded("nested/.DS_Store", patterns)
+    assert is_excluded(".git/HEAD", patterns)
+    assert is_excluded("sub/.git/config", patterns)
+    assert is_excluded("node_modules/pkg/index.js", patterns)
+    assert not is_excluded("node_modules", patterns)  # trailing / matches dir segments only
+    assert is_excluded("docs/notes.draft", patterns)
+    assert not is_excluded("docs/sub/notes.draft", patterns)
+    assert is_excluded("a/cache/x.log", patterns)
+    assert is_excluded("a/b/c/cache/x.log", patterns)
+    assert not is_excluded("src/main.py", patterns)
+
+    ig = tmp_path / ".o2cloudignore"
+    ig.write_text("# header\n\n  *.bak  \n# another\nbuild/\n", encoding="utf-8")
+    assert load_ignore_patterns(ig) == ["*.bak", "build/"]
+
+
+@respx.mock
+def test_sync_skips_internal_part_files_and_user_excludes(tmp_path: Path) -> None:
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / "keep.txt").write_text("ok")
+    (local / "scratch.tmp").write_text("temp")
+    (local / ".keep.txt.o2cloud.part").write_text("partial")
+    (local / ".o2cloud-abc123.part").write_text("partial2")
+    (local / ".git").mkdir()
+    (local / ".git" / "HEAD").write_text("ref: refs/heads/main")
+
+    # Seed baseline with a previously-synced scratch.tmp to prove --exclude + --delete
+    # does NOT delete it or strip it from the persisted manifest.
+    mpath = manifest_path(local, "/", profile="default")
+    m = Manifest(
+        entries={
+            "scratch.tmp": BaselineEntry(local_sig="4:1", remote_sig="etag:old", remote_id="x")
+        }
+    )
+    ManifestWriter(mpath, m).commit(
+        "scratch.tmp", local_sig="4:1", remote_sig="etag:old", remote_id="x"
+    )
+
+    _mock_root([])
+    respx.get(f"{SAPI}/media").mock(
+        return_value=_ok(
+            {
+                "media": [
+                    {"id": "r1", "mediatype": "file"},
+                    {"id": "r2", "mediatype": "file"},
+                ],
+                "more": False,
+            }
+        )
+    )
+    respx.post(f"{SAPI}/media/file").mock(
+        return_value=_ok(
+            {
+                "files": [
+                    {"id": "r1", "name": "remote.tmp", "size": 2, "mediatype": "file"},
+                    {"id": "r2", "name": "remote.txt", "size": 2, "mediatype": "file"},
+                ]
+            }
+        )
+    )
+
+    svc = _service()
+    plan = SyncEngine(svc, profile="default").plan(
+        local,
+        "/",
+        direction=SyncDirection.TWO_WAY,
+        delete=True,
+        exclude=["*.tmp", ".git"],
+    )
+    svc.close()
+
+    assert _ops(plan) == {"keep.txt": "upload", "remote.txt": "download"}
+    # Excluded baseline entry remains untouched.
+    assert "scratch.tmp" in load_manifest(mpath).entries
+
+
+def test_sync_delete_local_blocks_path_traversal(tmp_path: Path) -> None:
+    outside = tmp_path / "important.txt"
+    outside.write_text("do not delete")
+    local = tmp_path / "sync_root"
+    local.mkdir()
+
+    svc = _service()
+    engine = SyncEngine(svc, profile="default")
+    writer = ManifestWriter(manifest_path(local, "/", profile="default"), Manifest())
+    outcome = engine._apply(
+        SyncAction(op="delete_local", path="../important.txt", reason="deleted remotely"),
+        local,
+        "/",
+        {},
+        {},
+        {},
+        writer,
+    )
+    svc.close()
+
+    assert outcome.op == "failed"
+    assert "outside" in (outcome.reason or "")
+    assert outside.exists()
+
+
+@respx.mock
+def test_cli_sync_exclude_and_o2cloudignore(tmp_path: Path) -> None:
+    SecretStore("default").set("token", TOKEN)
+    local = tmp_path / "dir"
+    local.mkdir()
+    (local / "keep.txt").write_text("a")
+    (local / "drop.log").write_text("b")
+    (local / "ignored.bak").write_text("c")
+    (local / ".o2cloudignore").write_text("*.bak\n.o2cloudignore\n", encoding="utf-8")
+
+    _mock_root([])
+    respx.get(f"{SAPI}/media").mock(return_value=_ok({"media": [], "more": False}))
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["sync", str(local), "/", "--up", "--dry-run", "-x", "*.log", "--json"],
+    )
+    assert res.exit_code == 0, res.stdout
+    data = json.loads(res.stdout)["data"]
+    assert [a["path"] for a in data["actions"]] == ["keep.txt"]
+
+    # --no-ignore-file skips .o2cloudignore so ignored.bak shows up.
+    res2 = runner.invoke(
+        app,
+        ["sync", str(local), "/", "--up", "--dry-run", "--no-ignore-file", "-x", "*.log", "--json"],
+    )
+    assert res2.exit_code == 0, res2.stdout
+    paths2 = [a["path"] for a in json.loads(res2.stdout)["data"]["actions"]]
+    assert "ignored.bak" in paths2
+    assert "drop.log" not in paths2
+
+    # Mutually exclusive flags -> exit 1.
+    res_bad = runner.invoke(
+        app,
+        [
+            "sync",
+            str(local),
+            "/",
+            "--ignore-file",
+            str(local / ".o2cloudignore"),
+            "--no-ignore-file",
+            "--json",
+        ],
+    )
+    assert res_bad.exit_code == 1
+
+    # Missing explicit --ignore-file -> exit 3 (not_found).
+    res_missing = runner.invoke(
+        app,
+        ["sync", str(local), "/", "--ignore-file", str(tmp_path / "nope.ignore"), "--json"],
+    )
+    assert res_missing.exit_code == 3
