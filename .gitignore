@@ -44,9 +44,14 @@ Thumbs.db
 # o2cloud local state (non-secret metadata, caches, sync manifests)
 .o2cloud-state/
 
-# Local tooling / editor state
-.omc/
-.claude/
-
 # Network captures — may contain live tokens/cookies/PII
 *.har
+
+# --- Claude Code / OMC (politica unificada) ---
+# Solo estado local por maquina. El resto de .claude/ (skills, agents,
+# commands, CLAUDE.md) SI se versiona y se comparte con el equipo.
+.claude/settings.local.json
+.claude/worktrees/
+.claude/scheduled_tasks.lock
+.claude/skills/**/state/
+.omc/
