@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `o2cloud login --import-cookie -` and `--import-token -` to read credentials from `stdin` without
+  exposing them in shell history or `argv`, plus `--verify` to immediately run a read-only `whoami`
+  validation.
+- `o2cloud url <remote>` to print/emit the self-authenticated absolute download URL for a remote
+  file (suitable for piping into `curl`, `mpv`, `ffmpeg`, etc.).
+- `o2cloud verify <local> <remote>` (`--exclude` / `-x`) for read-only local ↔ remote file and
+  directory backup verification (exits `0` on match, `4` on size mismatch or missing entries).
+- `--dry-run` and repeatable `--exclude` / `-x <glob>` on `upload` and `download` (previewing
+  actions and conflict outcomes with zero local or remote mutations).
+- Size parser (`parse_size`: `B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`)
+  and `--min-size` / `--max-size` filters on `ls`, `search`, and `sync` (protecting baselined files
+  that exceed size filters from accidental `--delete`).
+- `o2cloud share create --description` (`-d`), `o2cloud share list --type media|folder`, and
+  `o2cloud trash ls --type folder|file|picture|video|audio`.
+
+### Changed
+
+- `O2CloudService.tree()` now traverses directly by `folder_id` (`O(N)` folder-list calls instead
+  of `O(depth * N)` root re-walks).
+- `O2CloudService.upload()` now uses a thread-safe per-operation remote-name cache (single
+  `GET /media` listing per destination folder, atomic `--rename` collision reservation under
+  `--jobs > 1`, and zero remote-existence lookups under `--force` / `sync`).
+- Updated [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/agent-usage.md`](docs/agent-usage.md),
+  [`docs/testing.md`](docs/testing.md), [`docs/roadmap.md`](docs/roadmap.md), and root `--help` to
+  reflect the complete CLI surface and confirmed SAPI endpoints.
+
 ## [0.6.0] - 2026-12-08
 
 ### Added

@@ -123,20 +123,21 @@ command never prompts. Global options are accepted before **or** after the comma
 
 | Command | Purpose |
 | --- | --- |
-| `login` / `logout` / `whoami` / `doctor` | authenticate, clear session, show identity, run health diagnostics (`--offline`) |
+| `login` / `logout` / `whoami` / `doctor` | authenticate (`--import-cookie -` via stdin, `--verify`), clear session, show identity, run health diagnostics (`--offline`) |
 | `account` / `quota` | storage usage (`--counts` for per-type item counts) and plan details |
-| `ls [remote]` / `tree [remote]` | list a folder (`--sort`, `--reverse`, `--type`) / recursive listing (`--max-depth/-L`, `--type`, `--no-detail`) |
-| `stat <remote>` / `du [remote]` / `cat <remote>` | file/folder metadata / recursive usage breakdown / stream raw bytes to stdout |
-| `upload <local...> [--to <remote>]` | upload files/dirs; `--to` required when >1 source; `--recursive/-r`, `--jobs/-j`, `--force/--skip/--rename` |
-| `download <remote...> [--to <local>]` | download files/dirs; `--to` required when >1 source; `--recursive/-r`, `--resume`, `--jobs/-j`, `--force/--skip/--rename` |
+| `ls [remote]` / `tree [remote]` | list a folder (`--sort`, `--reverse`, `--type`, `--min-size`/`--max-size`) / recursive listing (`--max-depth/-L`, `--type`, `--no-detail`) |
+| `stat <remote>` / `du [remote]` / `cat <remote>` / `url <remote>` | file/folder metadata / recursive usage breakdown / stream raw bytes to stdout / print signed download URL |
+| `verify <local> <remote>` | read-only local ↔ remote backup verification (`--exclude/-x`; exit `4` on diff) |
+| `upload <local...> [--to <remote>]` | upload files/dirs; `--to` required when >1 source; `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--force/--skip/--rename` |
+| `download <remote...> [--to <local>]` | download files/dirs; `--to` required when >1 source; `--recursive/-r`, `--resume`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--force/--skip/--rename` |
 | `mkdir <remote>` | create a folder (`--parents/-p` for nested paths) |
 | `mv <src> <dst>` / `cp <src> <dst>` | move/rename / copy (`--recursive/-r` for folders); `--force/--skip/--rename` |
 | `rm <remote>` | delete (to trash by default; `--permanent`) |
-| `search <query>` | client-side search (`--in <folder>`, `--type`, `--glob/-g`) |
+| `search <query>` | client-side search (`--in <folder>`, `--type`, `--glob/-g`, `--min-size`/`--max-size`) |
 | `labels` | list remote albums / labels (`--shared/--no-shared`) |
-| `share create/list/revoke` | share-link management |
-| `trash ls/restore/empty` | trash management |
-| `sync <local> <remote>` | directory sync (`--up/--down/--two-way`, `--dry-run`, `--delete`, `--exclude/-x`, `.o2cloudignore`, `--jobs/-j`, `--status`, `--reset-baseline`) |
+| `share create/list/revoke` | share-link management (`--description/-d`, `--type media\|folder`) |
+| `trash ls/restore/empty` | trash management (`trash ls --type`) |
+| `sync <local> <remote>` | directory sync (`--up/--down/--two-way`, `--dry-run`, `--delete`, `--exclude/-x`, `.o2cloudignore`, `--min-size`/`--max-size`, `--jobs/-j`, `--status`, `--reset-baseline`) |
 | `config get/set/unset/profiles` | manage local non-secret config and profiles |
 
 ## Using it from an agent or script

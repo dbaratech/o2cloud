@@ -486,6 +486,10 @@ class SapiClient:
         """Strip query string (tokens/signatures live there) before surfacing a URL."""
         return str(httpx.URL(url).copy_with(query=None))
 
+    def resolve_download_url(self, url: str) -> str:
+        """Turn a host-relative SAPI download path into an absolute URL."""
+        return self._resolve_download_url(url)
+
     def _resolve_download_url(self, url: str) -> str:
         if url.startswith("/"):
             return self.config.base_url.rstrip("/") + url

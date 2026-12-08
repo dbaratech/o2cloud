@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import sys
 from collections import Counter
 from typing import IO, Any, Literal
@@ -54,6 +55,7 @@ from .errors import (
     EXIT_PARTIAL_BATCH,
     EXIT_USAGE,
     O2CloudError,
+    UsageError,
 )
 
 ItemStatus = Literal["ok", "skipped", "conflict", "failed"]
@@ -270,6 +272,65 @@ def emit_batch(
             stream.write(line + "\n")
         stream.flush()
     return exit_code
+
+
+_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
+_SIZE_UNITS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "ki": 1024,
+    "kib": 1024,
+    "kb": 1000,
+    "m": 1024**2,
+    "mi": 1024**2,
+    "mib": 1024**2,
+    "mb": 1000**2,
+    "g": 1024**3,
+    "gi": 1024**3,
+    "gib": 1024**3,
+    "gb": 1000**3,
+    "t": 1024**4,
+    "ti": 1024**4,
+    "tib": 1024**4,
+    "tb": 1000**4,
+}
+
+
+def parse_size(spec: str) -> int:
+    """Parse a human byte-size spec (e.g. ``500K``, ``10M``, ``1.5GiB``, ``100MB``).
+
+    Binary suffixes (``K``/``KiB``, ``M``/``MiB``, ``G``/``GiB``, ``T``/``TiB``)
+    use powers of 1024; SI suffixes (``KB``, ``MB``, ``GB``, ``TB``) use powers
+    of 1000. Raises :class:`UsageError` on invalid input.
+    """
+    m = _SIZE_RE.match(spec)
+    if not m:
+        raise UsageError(f"invalid size specification {spec!r} (examples: 500K, 10M, 2GiB, 1024)")
+    value = float(m.group(1))
+    unit = m.group(2).lower()
+    factor = _SIZE_UNITS.get(unit)
+    if factor is None:
+        raise UsageError(
+            f"unknown size unit {m.group(2)!r} in {spec!r} (use B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T)"
+        )
+    return int(value * factor)
+
+
+def matches_size(
+    size: int | None,
+    *,
+    min_size: int | None = None,
+    max_size: int | None = None,
+) -> bool:
+    """Return True if *size* satisfies optional inclusive ``[min_size, max_size]`` bounds."""
+    if min_size is None and max_size is None:
+        return True
+    if size is None:
+        return False
+    if min_size is not None and size < min_size:
+        return False
+    return not (max_size is not None and size > max_size)
 
 
 def format_bytes(num_bytes: int | None) -> str:
@@ -508,6 +569,8 @@ __all__ = [
     "BatchItem",
     "ItemStatus",
     "format_bytes",
+    "parse_size",
+    "matches_size",
     "success_envelope",
     "error_envelope",
     "batch_envelope",

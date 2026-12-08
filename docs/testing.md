@@ -36,8 +36,8 @@ Without `uv` (activated virtual environment):
 pytest -q
 ```
 
-The opt-in live smoke test (real login + quota) is marked `live` and gated behind `O2CLOUD_LIVE=1`;
-it is skipped by default and never runs in CI.
+The opt-in read-only live smoke test (`whoami` + `quota` + root `ls` in `tests/test_live_smoke.py`)
+is marked `live` and gated behind `O2CLOUD_LIVE=1`; it is skipped by default and never runs in CI.
 
 ## Test organization
 
@@ -70,7 +70,7 @@ uv run pytest -q        # tests
 
 ## Coverage
 
-The suite aims for high coverage of the infrastructure, the output contract, the CLI surface, the
-service/sync layers, and the SAPI client (tracked in [`roadmap.md`](roadmap.md)). Endpoints that are
-still best-effort (`share`, `trash`, `search`, pending further live capture) are covered against
-their documented request/response shapes via `respx`.
+The suite aims for high branch coverage (currently ~90% across `src/o2cloud`) of the
+infrastructure, the output contract, the CLI surface, the service/sync layers, and the SAPI client
+(tracked in [`roadmap.md`](roadmap.md)). All SAPI resources are verified against their observed
+live and web-portal request/response shapes via `respx`.

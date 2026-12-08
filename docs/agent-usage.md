@@ -81,17 +81,38 @@ MobileConnect — not reproducible headless; see `apk-analysis.md`). So:
 Pattern: human logs in → export `O2CLOUD_COOKIE`/`O2CLOUD_TOKEN` into the agent's environment →
 agent runs until it sees `exit 2` → agent signals for a fresh login.
 
-## 6. Command cheatsheet (all accept `--json`)
-`login` · `logout` · `whoami` · `account` · `quota` · `ls [remote]` · `tree [remote]` ·
-`stat <remote>` · `upload <local…> --to <remote>` · `download <remote…> --to <local>` ·
-`mkdir` · `mv` · `cp` · `rm [--permanent]` · `search` · `sync` · `share` · `trash` · `config`.
+## 6. Command cheatsheet (all except `cat` accept `--json`)
+
+- **Auth & diagnostics:** `login [--import-cookie <hdr|->] [--verify]` · `logout` · `whoami` ·
+  `doctor [--online|--offline]`
+- **Account & usage:** `account` · `quota [--counts]` · `du [remote] [-L N]` ·
+  `labels [--shared/--no-shared]`
+- **Browse & inspect:** `ls [remote] [--sort name|size|date] [--reverse] [--type …] [--min-size …] [--max-size …] [--no-detail]` ·
+  `tree [remote] [-L N] [--type …] [--no-detail]` · `stat <remote>` · `url <remote>` ·
+  `cat <remote>` *(raw bytes to stdout; rejects `--json`)* ·
+  `search <query> [--in <folder>] [--type …] [--glob] [--min-size …] [--max-size …]` ·
+  `verify <local> <remote> [-x <glob>…]` *(read-only diff; exit `4` on mismatch)*
+- **Transfers & mutations:** `upload <local…> [--to <remote>] [-r] [--dry-run] [-x <glob>…] [-j 1..8]` ·
+  `download <remote…> [--to <local>] [-r] [--resume] [--dry-run] [-x <glob>…] [-j 1..8]` ·
+  `mkdir <remote> [-p]` · `mv <src> <dst>` · `cp <src> <dst> [-r]` · `rm <remote> [--permanent]`
+- **Sync:** `sync <local> <remote> [--up|--down|--two-way] [--dry-run] [--delete] [--prefer-local|--prefer-remote] [-x <glob>…] [--ignore-file …|--no-ignore-file] [--min-size …] [--max-size …] [-j 1..8] [--status|--reset-baseline]`
+- **Share, trash & config:** `share create <remote> [-d <desc>] [--expires …] | list [-t media|folder] | revoke <id>` ·
+  `trash ls [-t …] | restore <id> | empty --yes` ·
+  `config get [key] | set <key> <val> | unset <key> | profiles`
 
 Multi-source `upload`/`download` require `--to`. Conflict flags: `--force` / `--skip` / `--rename`.
 
 ## 7. Gotchas
 - **`ls` names:** `ls`/`tree` resolve file names by default (a batch detail call). For maximum
   speed on huge folders where you only need ids, pass **`--no-detail`** (files then list by `id`).
+- **Pre-flight health check:** run `o2cloud doctor --json` before long unattended pipelines to verify
+  that both `JSESSIONID` and `validationKey` are present and the session is still active.
+- **Avoid shell-history leaks:** prefer `O2CLOUD_COOKIE` / `O2CLOUD_TOKEN` env vars, or pipe into
+  `o2cloud login --import-cookie - --verify`.
+- **Safe previews:** use `--dry-run` on `upload`, `download`, and `sync`, and `o2cloud verify` to
+  confirm backups without mutating anything.
 - **Eventual consistency:** after `upload`, a file may take a few seconds to appear in `ls`. Poll.
-- **Operate by id when unsure:** `download`/`rm`/`stat` accept a remote name **or** the item `id`;
-  ids are unambiguous and always resolvable.
-- **`search`/`share`:** best-effort (client-side filter / limited capture) — verify results.
+- **Operate by id when unsure:** `download`/`rm`/`stat`/`mv`/`cp`/`url`/`cat` accept a remote path
+  **or** bare numeric item `id`; ids are unambiguous and always resolvable.
+- **`search`:** confirmed client-side filter (O2 Cloud has no server search endpoint); combine
+  `--in <folder>` and `--type <mediatype>` to minimize detail API calls on large accounts.

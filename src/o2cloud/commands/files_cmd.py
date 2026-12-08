@@ -9,14 +9,15 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import typer
 
-from ..errors import O2CloudError, UsageError
-from ..output import BatchItem
+from ..errors import ConflictError, O2CloudError, UsageError
+from ..output import BatchItem, format_bytes, parse_size
 from ..progress import make_transfer_progress
 from ..service import ConflictPolicy, O2CloudService
-from ..state import AppState, emit_fail
+from ..state import AppState, emit_fail, emit_ok
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
 from ._run import build_service, run, run_batch
 
@@ -44,6 +45,16 @@ _DETAIL_OPT = typer.Option(
 )
 
 
+def _parse_size_opt(state: AppState, command: str, raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    try:
+        return parse_size(raw)
+    except O2CloudError as exc:
+        emit_fail(state, command, exc)
+        raise  # pragma: no cover - emit_fail exits
+
+
 def ls(
     ctx: typer.Context,
     remote: str = typer.Argument("/", help="Remote folder to list."),
@@ -56,6 +67,12 @@ def ls(
         "-t",
         help="Filter by entry type: folder, file, picture, video, or audio.",
     ),
+    min_size: str | None = typer.Option(
+        None, "--min-size", help="Minimum file size (e.g. 100K, 10M, 1GiB)."
+    ),
+    max_size: str | None = typer.Option(
+        None, "--max-size", help="Maximum file size (e.g. 50M, 2GiB)."
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -63,6 +80,8 @@ def ls(
 ) -> None:
     """List a remote folder."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    min_b = _parse_size_opt(state, "ls", min_size)
+    max_b = _parse_size_opt(state, "ls", max_size)
     run(
         state,
         "ls",
@@ -74,6 +93,8 @@ def ls(
                 sort=sort,
                 reverse=reverse,
                 mediatype=item_type,
+                min_size=min_b,
+                max_size=max_b,
             )
         ],
     )
@@ -132,6 +153,15 @@ def upload(
         None, "--to", help="Remote destination. Optional for a single source; required when >1."
     ),
     recursive: bool = typer.Option(False, "--recursive", "-r", help="Recurse into directories."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview uploads without mutating remote files or folders."
+    ),
+    exclude: list[str] | None = typer.Option(
+        None,
+        "--exclude",
+        "-x",
+        help="Exclude matching relative paths or names during recursive upload (glob; repeatable).",
+    ),
     jobs: int = _JOBS,
     force: bool = _FORCE,
     skip: bool = _SKIP,
@@ -157,6 +187,8 @@ def upload(
                 dest,
                 policy=policy,
                 recursive=recursive,
+                dry_run=dry_run,
+                exclude=exclude or (),
                 jobs=jobs,
                 on_file_progress=progress.track,
             )
@@ -177,6 +209,17 @@ def download(
         False,
         "--resume",
         help="Resume an interrupted download from its .part file using HTTP Range.",
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview downloads without writing local files or folders."
+    ),
+    exclude: list[str] | None = typer.Option(
+        None,
+        "--exclude",
+        "-x",
+        help=(
+            "Exclude matching relative paths or names during recursive download (glob; repeatable)."
+        ),
     ),
     jobs: int = _JOBS,
     force: bool = _FORCE,
@@ -212,6 +255,8 @@ def download(
                 policy=policy,
                 recursive=recursive,
                 resume=resume,
+                dry_run=dry_run,
+                exclude=exclude or (),
                 jobs=jobs,
                 on_file_progress=progress.track,
             )
@@ -307,6 +352,88 @@ def cp(
     )
 
 
+def url(
+    ctx: typer.Context,
+    remote: str = typer.Argument(..., help="Remote file to resolve a download URL for."),
+    json: bool = JSON_OPT,
+    verbose: bool = VERBOSE_OPT,
+    quiet: bool = QUIET_OPT,
+    profile: str = PROFILE_OPT,
+) -> None:
+    """Print the direct signed download URL for a remote file."""
+    state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    run(state, "url", lambda svc: svc.download_url(remote), human=lambda d: str(d["url"]))
+
+
+def _format_verify_human(report: dict[str, Any]) -> str:
+    status = "OK" if report.get("verified") else "DIFF"
+    lines = [
+        f"verify [{status}] {report.get('local')} ↔ {report.get('remote')} "
+        f"(matched: {report.get('matched', 0)})"
+    ]
+    mismatches = report.get("size_mismatch")
+    if isinstance(mismatches, list):
+        for m in mismatches:
+            lines.append(
+                f"  size_mismatch   {m['path']}  "
+                f"(local={format_bytes(m['local_size'])}, remote={format_bytes(m['remote_size'])})"
+            )
+    for label, key in (
+        ("missing_remote", "missing_remote"),
+        ("missing_local", "missing_local"),
+        ("unknown_size", "unknown_size"),
+    ):
+        entries = report.get(key)
+        if isinstance(entries, list):
+            for p in entries:
+                lines.append(f"  {label:<14}  {p}")
+    return "\n".join(lines)
+
+
+def verify(
+    ctx: typer.Context,
+    local: Path = typer.Argument(..., help="Local file or directory to verify."),
+    remote: str = typer.Argument(..., help="Remote file or directory to compare against."),
+    exclude: list[str] | None = typer.Option(
+        None,
+        "--exclude",
+        "-x",
+        help="Exclude matching relative paths or names (glob; repeatable).",
+    ),
+    json: bool = JSON_OPT,
+    verbose: bool = VERBOSE_OPT,
+    quiet: bool = QUIET_OPT,
+    profile: str = PROFILE_OPT,
+) -> None:
+    """Verify local file/directory contents against remote (read-only; exit 4 on diff)."""
+    state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    svc = build_service(state)
+    try:
+        report = svc.verify(local, remote, exclude=exclude or ())
+    except O2CloudError as exc:
+        emit_fail(state, "verify", exc)
+        return
+    finally:
+        svc.close()
+
+    if report["verified"]:
+        emit_ok(state, "verify", report, human=_format_verify_human(report))
+        return
+
+    if state.json:
+        emit_fail(
+            state,
+            "verify",
+            ConflictError(
+                "local and remote differ",
+                detail=report,
+            ),
+        )
+        return
+    typer.echo(_format_verify_human(report))
+    raise typer.Exit(ConflictError.exit_code)
+
+
 def cat(
     ctx: typer.Context,
     remote: str = typer.Argument(..., help="Remote file to stream to stdout."),
@@ -371,6 +498,12 @@ def search(
         "-g",
         help="Match query as a case-insensitive glob pattern (e.g. '*.pdf').",
     ),
+    min_size: str | None = typer.Option(
+        None, "--min-size", help="Minimum file size (e.g. 100K, 10M, 1GiB)."
+    ),
+    max_size: str | None = typer.Option(
+        None, "--max-size", help="Maximum file size (e.g. 50M, 2GiB)."
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -378,6 +511,8 @@ def search(
 ) -> None:
     """Search remote items (client-side filter fallback)."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    min_b = _parse_size_opt(state, "search", min_size)
+    max_b = _parse_size_opt(state, "search", max_size)
     run(
         state,
         "search",
@@ -388,6 +523,8 @@ def search(
                 folder=in_folder,
                 mediatype=item_type,
                 use_glob=use_glob,
+                min_size=min_b,
+                max_size=max_b,
             )
         ],
     )
@@ -418,6 +555,8 @@ def register(app: typer.Typer) -> None:
     app.command("stat")(stat)
     app.command("du")(du)
     app.command("cat")(cat)
+    app.command("url")(url)
+    app.command("verify")(verify)
     app.command("upload")(upload)
     app.command("download")(download)
     app.command("mkdir")(mkdir)
@@ -434,6 +573,8 @@ __all__ = [
     "stat",
     "du",
     "cat",
+    "url",
+    "verify",
     "upload",
     "download",
     "mkdir",

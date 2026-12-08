@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..errors import UsageError
 from .client import SapiClient
 from .models import ShareLink
 
@@ -29,18 +30,24 @@ class ShareApi:
     def __init__(self, client: SapiClient) -> None:
         self._client = client
 
-    def list(self) -> list[ShareLink]:
-        """List active media-set links and shared-folder links."""
+    def list(self, *, kind: str | None = None) -> list[ShareLink]:
+        """List active media-set links and/or shared-folder links."""
+        if kind is not None and kind not in ("media", "folder"):
+            raise UsageError(f"invalid --type value {kind!r} (choose from: media, folder)")
         out: list[ShareLink] = []
-        media_data = self._client.get("/media/set", params={"action": "list-media-sets"})
-        for link in media_data.get("links", []) if isinstance(media_data, dict) else []:
-            if isinstance(link, dict):
-                out.append(_to_share_link(link, kind="media"))
+        if kind in (None, "media"):
+            media_data = self._client.get("/media/set", params={"action": "list-media-sets"})
+            for link in media_data.get("links", []) if isinstance(media_data, dict) else []:
+                if isinstance(link, dict):
+                    out.append(_to_share_link(link, kind="media"))
 
-        folder_data = self._client.post("/link", params={"action": "get"}, json_body={"data": {}})
-        for link in folder_data.get("links", []) if isinstance(folder_data, dict) else []:
-            if isinstance(link, dict):
-                out.append(_to_share_link(link, kind="folder"))
+        if kind in (None, "folder"):
+            folder_data = self._client.post(
+                "/link", params={"action": "get"}, json_body={"data": {}}
+            )
+            for link in folder_data.get("links", []) if isinstance(folder_data, dict) else []:
+                if isinstance(link, dict):
+                    out.append(_to_share_link(link, kind="folder"))
         return out
 
     def create(

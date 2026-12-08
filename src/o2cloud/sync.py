@@ -46,6 +46,7 @@ from .api.models import MediaItem, SyncAction, SyncPlan
 from .config import DEFAULT_PROFILE, state_dir
 from .errors import O2CloudError, UsageError
 from .logging import get_logger
+from .output import matches_size
 from .paths import normalize_remote, remote_join
 from .progress import FileProgressFactory
 from .service import O2CloudService
@@ -514,7 +515,13 @@ class SyncEngine:
 
     # --- snapshots --------------------------------------------------------
     def _scan_local(
-        self, local_root: Path, *, exclude: Sequence[str] = ()
+        self,
+        local_root: Path,
+        *,
+        exclude: Sequence[str] = (),
+        min_size: int | None = None,
+        max_size: int | None = None,
+        skipped_out: set[str] | None = None,
     ) -> tuple[dict[str, str], dict[str, Path]]:
         sigs: dict[str, str] = {}
         files: dict[str, Path] = {}
@@ -525,12 +532,24 @@ class SyncEngine:
                 rel = path.relative_to(local_root).as_posix()
                 if _is_internal_temp_file(rel) or (exclude and is_excluded(rel, exclude)):
                     continue
+                if (min_size is not None or max_size is not None) and not matches_size(
+                    path.stat().st_size, min_size=min_size, max_size=max_size
+                ):
+                    if skipped_out is not None:
+                        skipped_out.add(rel)
+                    continue
                 sigs[rel] = local_signature(path)
                 files[rel] = path
         return sigs, files
 
     def _scan_remote(
-        self, remote_root: str, *, exclude: Sequence[str] = ()
+        self,
+        remote_root: str,
+        *,
+        exclude: Sequence[str] = (),
+        min_size: int | None = None,
+        max_size: int | None = None,
+        skipped_out: set[str] | None = None,
     ) -> tuple[dict[str, str], dict[str, MediaItem]]:
         sigs: dict[str, str] = {}
         items: dict[str, MediaItem] = {}
@@ -541,6 +560,12 @@ class SyncEngine:
             full = item.path or remote_join(remote_root, name)
             rel = _relativize(full, remote_root)
             if exclude and is_excluded(rel, exclude):
+                continue
+            if (min_size is not None or max_size is not None) and not matches_size(
+                item.size, min_size=min_size, max_size=max_size
+            ):
+                if skipped_out is not None:
+                    skipped_out.add(rel)
                 continue
             sigs[rel] = remote_signature(item)
             items[rel] = item
@@ -556,14 +581,35 @@ class SyncEngine:
         delete: bool = False,
         resolution: ConflictResolution = ConflictResolution.NONE,
         exclude: Sequence[str] = (),
+        min_size: int | None = None,
+        max_size: int | None = None,
     ) -> SyncPlan:
         """Compute the three-way action plan (``--dry-run`` renders this)."""
+        if min_size is not None and max_size is not None and min_size > max_size:
+            raise UsageError("--min-size cannot exceed --max-size")
         manifest = load_manifest(manifest_path(local_root, remote_root, profile=self.profile))
-        local_sigs, _ = self._scan_local(local_root, exclude=exclude)
-        remote_sigs, _ = self._scan_remote(remote_root, exclude=exclude)
+        size_skipped: set[str] = set()
+        local_sigs, _ = self._scan_local(
+            local_root,
+            exclude=exclude,
+            min_size=min_size,
+            max_size=max_size,
+            skipped_out=size_skipped,
+        )
+        remote_sigs, _ = self._scan_remote(
+            remote_root,
+            exclude=exclude,
+            min_size=min_size,
+            max_size=max_size,
+            skipped_out=size_skipped,
+        )
         baseline = (
-            {p: e for p, e in manifest.entries.items() if not is_excluded(p, exclude)}
-            if exclude
+            {
+                p: e
+                for p, e in manifest.entries.items()
+                if p not in size_skipped and not (exclude and is_excluded(p, exclude))
+            }
+            if (exclude or size_skipped)
             else manifest.entries
         )
         return diff(
@@ -586,19 +632,40 @@ class SyncEngine:
         dry_run: bool = False,
         resolution: ConflictResolution = ConflictResolution.NONE,
         exclude: Sequence[str] = (),
+        min_size: int | None = None,
+        max_size: int | None = None,
         jobs: int = 1,
         on_file_progress: FileProgressFactory | None = None,
     ) -> SyncPlan:
         """Execute the sync plan with per-action manifest commits under a lock."""
         if jobs < 1 or jobs > 8:
             raise UsageError(f"--jobs must be between 1 and 8 (got {jobs})")
+        if min_size is not None and max_size is not None and min_size > max_size:
+            raise UsageError("--min-size cannot exceed --max-size")
         mpath = manifest_path(local_root, remote_root, profile=self.profile)
         manifest = load_manifest(mpath)
-        local_sigs, _ = self._scan_local(local_root, exclude=exclude)
-        remote_sigs, remote_items = self._scan_remote(remote_root, exclude=exclude)
+        size_skipped: set[str] = set()
+        local_sigs, _ = self._scan_local(
+            local_root,
+            exclude=exclude,
+            min_size=min_size,
+            max_size=max_size,
+            skipped_out=size_skipped,
+        )
+        remote_sigs, remote_items = self._scan_remote(
+            remote_root,
+            exclude=exclude,
+            min_size=min_size,
+            max_size=max_size,
+            skipped_out=size_skipped,
+        )
         baseline = (
-            {p: e for p, e in manifest.entries.items() if not is_excluded(p, exclude)}
-            if exclude
+            {
+                p: e
+                for p, e in manifest.entries.items()
+                if p not in size_skipped and not (exclude and is_excluded(p, exclude))
+            }
+            if (exclude or size_skipped)
             else manifest.entries
         )
         computed = diff(

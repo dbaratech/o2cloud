@@ -29,12 +29,12 @@ Python ≥ 3.11 · `httpx` (transport) · `typer` + `rich` (CLI) · `pydantic` /
 ```
 src/o2cloud/
   cli.py                 Typer app: global --json/--verbose/--quiet/--profile/--version, help, wiring
-  commands/              one module per command group (auth, account, files, sync, share, trash, config)
-  service.py             use-case orchestration (list/upload/download/sync, conflict policy)
-  sync.py, paths.py      three-way sync engine; remote-path <-> folder-id resolution
+  commands/              one module per command group (auth, account, files, sync, share, trash, labels, config, doctor)
+  service.py             use-case orchestration (list/tree/du/verify/cat/url/upload/download/cp/mv/rm, conflict policy)
+  sync.py, paths.py      three-way sync engine (exclusions, size filters, lock, manifest); remote-path <-> folder-id resolution
   api/                   SAPI client + typed models
     client.py            httpx transport: auth, rate limiter, envelope parsing, retry, error mapping, streaming download/upload
-    auth.py quota.py media.py folders.py trash.py share.py   resource wrappers
+    auth.py quota.py media.py folders.py labels.py trash.py share.py   resource wrappers
     models.py            pydantic models (extra="allow" — tolerant to sparse or richer real responses)
   auth/
     oidc.py              login orchestration + validationKey/cookie extraction and persistence
@@ -85,13 +85,17 @@ page, the user completes MobileConnect/SMS, and the CLI harvests the cookies inc
 ## 9. SAPI surface (observed)
 
 Base `https://cloud.o2online.es/sapi`. Envelopes: success `{data, responsetime}` / error
-`{error{code,message,parameters,cause}, responsetime}` (an error may arrive with HTTP 200).
-Key operations: quota `GET /media?action=get-storage-space`; account `GET /profile?action=get`;
-folders `POST /media/folder?action=get`; media list `GET /media?action=get` (sparse); detail
-`POST /media/file?action=get {data:{files:[{id}]}}` (includes `url`); download = GET the signed
-relative `url` made absolute; upload = multipart to the upload host (`data` + `file` parts,
-`YYYYMMDDThhmmssZ` dates); delete `POST /media/file?action=delete {data:{files:[id]}}`; server-side
-copy `action=copy`. The full map is in [`api-reference.md`](api-reference.md).
+`{error{code,message,parameters,cause}, responsetime}` (an error may arrive with HTTP 200; folder
+hard-delete returns an empty HTTP 200). Key operations: quota `GET /media?action=get-storage-space`;
+account `GET /profile?action=get`; root & child folders `GET /media/folder/root?action=get` and
+`GET /media/folder?action=list&parentid=<id>`; media list `GET /media?action=get&folderid=<id>&offset=<n>`
+(sparse); batch detail across all 4 types `POST /media/<type>?action=get {data:{ids:[…]}}`
+(includes `url`); download = GET the signed relative `url` made absolute (with optional HTTP `Range`
+resume); upload = multipart to `upload.cloud.o2online.es/sapi/upload?action=save` (`data` + `file`
+parts, `X-deviceid: web-…`, `YYYYMMDDThhmmssZ` dates); rename/move `POST /upload/<type>?action=save-metadata`;
+soft/hard delete `POST /media/<type>?action=delete&softdelete=true` / `POST /media?action=delete {data:{ids:[…]}}`;
+server-side copy `POST /media/file?action=copy {data:{id,parentid,name}}`; labels
+`POST /label?action=get`. The full map is in [`api-reference.md`](api-reference.md).
 
 ## 10. Error handling and exit codes
 

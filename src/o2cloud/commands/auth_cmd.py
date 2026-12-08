@@ -8,16 +8,25 @@ header) or ``--import-token`` (kept for testing/compatibility). See :mod:`o2clou
 
 from __future__ import annotations
 
+import sys
+
 import typer
 
 from ..auth import oidc
-from ..errors import O2CloudError
+from ..errors import O2CloudError, UsageError
 from ..secrets import SecretStore
 from ..service import O2CloudService
 from ..session import clear_session
 from ..state import emit_fail, emit_ok
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
-from ._run import run
+from ._run import build_service, run
+
+
+def _read_stdin_secret(label: str) -> str:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        raise UsageError(f"stdin was empty; pipe a {label} when passing '-'")
+    return raw
 
 
 def login(
@@ -25,14 +34,19 @@ def login(
     import_token: str | None = typer.Option(
         None,
         "--import-token",
-        help="Import a bare validationKey (32 hex). NOTE: usually NOT enough on its "
-        "own — O2 also needs the JSESSIONID cookie; prefer --import-cookie.",
+        help="Import a bare validationKey (32 hex), or '-' to read from stdin. "
+        "NOTE: O2 also needs JSESSIONID; prefer --import-cookie.",
     ),
     import_cookie: str | None = typer.Option(
         None,
         "--import-cookie",
-        help="Import the full browser Cookie header (JSESSIONID + validationKey + …) "
-        "from a logged-in /sapi request — the manual fallback when Playwright is absent.",
+        help="Import the full browser Cookie header (JSESSIONID + validationKey + …), "
+        "or '-' to read from stdin without exposing it in shell history.",
+    ),
+    verify: bool = typer.Option(
+        False,
+        "--verify",
+        help="Immediately verify the session with a read-only whoami call.",
     ),
     timeout: int = typer.Option(
         300, "--timeout", help="Seconds to wait for you to finish the browser login."
@@ -47,13 +61,23 @@ def login(
 ) -> None:
     """Log in: open a browser and capture the session (default), or import a cookie/token."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    if import_token is not None and import_cookie is not None:
+        emit_fail(
+            state,
+            "login",
+            UsageError("--import-token and --import-cookie are mutually exclusive"),
+        )
     secrets = SecretStore(state.profile)
     try:
         if import_token is not None:
-            meta = oidc.import_token(state.config, secrets, import_token, profile=state.profile)
+            raw_token = _read_stdin_secret("token") if import_token == "-" else import_token
+            meta = oidc.import_token(state.config, secrets, raw_token, profile=state.profile)
             mode = "import-token"
         elif import_cookie is not None:
-            meta = oidc.import_cookie(state.config, secrets, import_cookie, profile=state.profile)
+            raw_cookie = (
+                _read_stdin_secret("cookie header") if import_cookie == "-" else import_cookie
+            )
+            meta = oidc.import_cookie(state.config, secrets, raw_cookie, profile=state.profile)
             mode = "import-cookie"
         else:
             meta = oidc.login(
@@ -64,14 +88,30 @@ def login(
                 headless=headless,
             )
             mode = "browser"
+
+        payload: dict[str, object] = {
+            "profile": meta.profile,
+            "base_url": meta.base_url,
+            "mode": mode,
+        }
+        if verify:
+            svc = build_service(state)
+            try:
+                acct = svc.whoami()
+            finally:
+                svc.close()
+            payload["verified"] = True
+            if acct.account_id:
+                payload["account_id"] = acct.account_id
     except O2CloudError as exc:
         emit_fail(state, "login", exc)
         return
+    suffix = " [verified]" if verify else ""
     emit_ok(
         state,
         "login",
-        {"profile": meta.profile, "base_url": meta.base_url, "mode": mode},
-        human=f"logged in (profile: {meta.profile}, via {mode})",
+        payload,
+        human=f"logged in (profile: {meta.profile}, via {mode}){suffix}",
     )
 
 

@@ -12,7 +12,8 @@ from pathlib import Path
 
 import typer
 
-from ..errors import ConflictError, NotFoundError, PartialBatchError, UsageError
+from ..errors import ConflictError, NotFoundError, O2CloudError, PartialBatchError, UsageError
+from ..output import parse_size
 from ..progress import make_transfer_progress
 from ..service import O2CloudService
 from ..state import emit_fail, emit_ok
@@ -63,6 +64,12 @@ def sync(
         "--no-ignore-file",
         help="Do not auto-load <local>/.o2cloudignore.",
     ),
+    min_size: str | None = typer.Option(
+        None, "--min-size", help="Skip files smaller than this size (e.g. 1K, 10M)."
+    ),
+    max_size: str | None = typer.Option(
+        None, "--max-size", help="Skip files larger than this size (e.g. 100M, 2GiB)."
+    ),
     jobs: int = typer.Option(1, "--jobs", "-j", help="Concurrent sync actions (1-8; default: 1)."),
     status: bool = typer.Option(
         False,
@@ -100,13 +107,9 @@ def sync(
     if reset_baseline_flag:
         try:
             res = reset_baseline(local, remote, profile=state.profile)
-        except Exception as exc:
-            from ..errors import O2CloudError
-
-            if isinstance(exc, O2CloudError):
-                emit_fail(state, "sync", exc)
-                return
-            raise
+        except O2CloudError as exc:
+            emit_fail(state, "sync", exc)
+            return
         msg = (
             f"reset sync baseline ({res['manifest']})"
             if res["removed"]
@@ -129,6 +132,13 @@ def sync(
             "sync",
             UsageError("--ignore-file and --no-ignore-file are mutually exclusive"),
         )
+
+    try:
+        min_bytes = parse_size(min_size) if min_size is not None else None
+        max_bytes = parse_size(max_size) if max_size is not None else None
+    except O2CloudError as exc:
+        emit_fail(state, "sync", exc)
+        return
 
     patterns: list[str] = []
     if ignore_file is not None:
@@ -161,6 +171,8 @@ def sync(
                 dry_run=dry_run,
                 resolution=resolution,
                 exclude=patterns,
+                min_size=min_bytes,
+                max_size=max_bytes,
                 jobs=jobs,
                 on_file_progress=progress.track,
             )

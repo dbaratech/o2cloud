@@ -18,6 +18,9 @@ def share_create(
     ctx: typer.Context,
     remote: str = typer.Argument(..., help="Remote file or folder to share."),
     expires: str | None = typer.Option(None, "--expires", help="Expiry (ISO-8601), if supported."),
+    description: str = typer.Option(
+        "", "--description", "-d", help="Optional description for a media-set share."
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -34,10 +37,14 @@ def share_create(
             except NotFoundError:
                 folder_id = None
             if folder_id is not None:
-                link = svc.share.create(folder_id, expires_at=expires, is_folder=True)
+                link = svc.share.create(
+                    folder_id, expires_at=expires, description=description, is_folder=True
+                )
                 return link.model_dump(mode="json")
         item = svc.resolver.resolve_item(remote)
-        link = svc.share.create(item.id, expires_at=expires, is_folder=False)
+        link = svc.share.create(
+            item.id, expires_at=expires, description=description, is_folder=False
+        )
         return link.model_dump(mode="json")
 
     run(state, "share", _op)
@@ -46,6 +53,12 @@ def share_create(
 @share_app.command("list")
 def share_list(
     ctx: typer.Context,
+    item_type: str | None = typer.Option(
+        None,
+        "--type",
+        "-t",
+        help="Filter by share kind: media or folder.",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -56,7 +69,7 @@ def share_list(
     run(
         state,
         "share",
-        lambda svc: [s.model_dump(mode="json") for s in svc.share.list()],
+        lambda svc: [s.model_dump(mode="json") for s in svc.share.list(kind=item_type)],
     )
 
 
