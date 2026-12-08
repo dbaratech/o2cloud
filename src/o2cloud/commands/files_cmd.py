@@ -14,6 +14,7 @@ from typing import Any
 import typer
 
 from ..errors import ConflictError, O2CloudError, UsageError
+from ..index import MetadataIndex
 from ..output import BatchItem, format_bytes, parse_size
 from ..progress import make_transfer_progress
 from ..service import ConflictPolicy, O2CloudService
@@ -25,6 +26,11 @@ _FORCE = typer.Option(False, "--force", help="Overwrite an existing destination.
 _SKIP = typer.Option(False, "--skip", help="Intentionally skip an existing destination (skipped).")
 _RENAME = typer.Option(False, "--rename", help="Auto-suffix to avoid an existing destination.")
 _JOBS = typer.Option(1, "--jobs", "-j", help="Concurrent file transfers (1-8; default: 1).")
+_BWLIMIT = typer.Option(
+    None,
+    "--bwlimit",
+    help="Limit transfer bandwidth per second (e.g. 5M, 500K, 10MB).",
+)
 
 
 def _conflict_policy(
@@ -53,6 +59,13 @@ def _parse_size_opt(state: AppState, command: str, raw: str | None) -> int | Non
     except O2CloudError as exc:
         emit_fail(state, command, exc)
         raise  # pragma: no cover - emit_fail exits
+
+
+def _parse_bwlimit_opt(state: AppState, command: str, raw: str | None) -> int | None:
+    val = _parse_size_opt(state, command, raw)
+    if val is not None and val <= 0:
+        emit_fail(state, command, UsageError("--bwlimit must be > 0"))
+    return val
 
 
 def ls(
@@ -163,6 +176,7 @@ def upload(
         help="Exclude matching relative paths or names during recursive upload (glob; repeatable).",
     ),
     jobs: int = _JOBS,
+    bwlimit: str | None = _BWLIMIT,
     force: bool = _FORCE,
     skip: bool = _SKIP,
     rename: bool = _RENAME,
@@ -174,6 +188,7 @@ def upload(
     """Upload files/dirs to a remote folder. '--to' is required with 2+ sources."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     policy = _conflict_policy(state, "upload", force=force, skip=skip, rename=rename)
+    bw_bytes = _parse_bwlimit_opt(state, "upload", bwlimit)
     if len(sources) > 1 and to is None:
         emit_fail(
             state, "upload", UsageError("--to is required when more than one source is given")
@@ -181,6 +196,7 @@ def upload(
     dest = to if to is not None else state.config.default_remote_root
 
     def _op(svc: O2CloudService) -> list[BatchItem]:
+        svc.set_bandwidth_limit(bw_bytes)
         with make_transfer_progress(state) as progress:
             return svc.upload(
                 sources,
@@ -222,6 +238,7 @@ def download(
         ),
     ),
     jobs: int = _JOBS,
+    bwlimit: str | None = _BWLIMIT,
     force: bool = _FORCE,
     skip: bool = _SKIP,
     rename: bool = _RENAME,
@@ -233,6 +250,7 @@ def download(
     """Download remote files/dirs to a local path. '--to' is required with 2+ sources."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     policy = _conflict_policy(state, "download", force=force, skip=skip, rename=rename)
+    bw_bytes = _parse_bwlimit_opt(state, "download", bwlimit)
     if len(remotes) > 1 and to is None:
         emit_fail(
             state, "download", UsageError("--to is required when more than one source is given")
@@ -248,6 +266,7 @@ def download(
     )
 
     def _op(svc: O2CloudService) -> list[BatchItem]:
+        svc.set_bandwidth_limit(bw_bytes)
         with make_transfer_progress(state) as progress:
             return svc.download(
                 remotes,
@@ -504,15 +523,35 @@ def search(
     max_size: str | None = typer.Option(
         None, "--max-size", help="Maximum file size (e.g. 50M, 2GiB)."
     ),
+    cache: bool = typer.Option(
+        False,
+        "--cache",
+        help="Query the local SQLite index offline (populate with 'o2cloud index refresh').",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Search remote items (client-side filter fallback)."""
+    """Search remote items (client-side filter fallback, or offline via --cache)."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     min_b = _parse_size_opt(state, "search", min_size)
     max_b = _parse_size_opt(state, "search", max_size)
+    if cache:
+        try:
+            hits = MetadataIndex(state.profile).search(
+                query,
+                folder=in_folder,
+                mediatype=item_type,
+                use_glob=use_glob,
+                min_size=min_b,
+                max_size=max_b,
+            )
+        except O2CloudError as exc:
+            emit_fail(state, "search", exc)
+            return
+        emit_ok(state, "search", [i.model_dump(mode="json") for i in hits])
+        return
     run(
         state,
         "search",
@@ -539,6 +578,11 @@ def du(
         "-L",
         help="Subfolder depth to include in breakdown (default: 1 = direct subfolders).",
     ),
+    cache: bool = typer.Option(
+        False,
+        "--cache",
+        help="Read from the local SQLite index offline (populate with 'o2cloud index refresh').",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -546,7 +590,100 @@ def du(
 ) -> None:
     """Summarize recursive storage usage for a remote folder."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    if cache:
+        try:
+            usage = MetadataIndex(state.profile).du(remote, max_depth=max_depth)
+        except O2CloudError as exc:
+            emit_fail(state, "du", exc)
+            return
+        emit_ok(state, "du", usage.model_dump(mode="json"))
+        return
     run(state, "du", lambda svc: svc.du(remote, max_depth=max_depth).model_dump(mode="json"))
+
+
+def dedupe(
+    ctx: typer.Context,
+    remote: str = typer.Argument("/", help="Remote folder to scan for duplicate files."),
+    by: str = typer.Option(
+        "etag",
+        "--by",
+        help="Duplicate grouping key: etag, name-size, name, or size.",
+    ),
+    keep: str = typer.Option(
+        "oldest",
+        "--keep",
+        help="Which copy to keep in each group: oldest, newest, shortest, or first.",
+    ),
+    trash_duplicates: bool = typer.Option(
+        False,
+        "--trash-duplicates",
+        help="Move redundant copies to trash (requires --yes unless --dry-run).",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        help="Confirm moving duplicates to trash when --trash-duplicates is set.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview which duplicates would be trashed without mutating anything.",
+    ),
+    min_size: str | None = typer.Option(
+        None, "--min-size", help="Ignore files smaller than this size (e.g. 1K, 10M)."
+    ),
+    max_size: str | None = typer.Option(
+        None, "--max-size", help="Ignore files larger than this size (e.g. 100M, 2GiB)."
+    ),
+    cache: bool = typer.Option(
+        False,
+        "--cache",
+        help="Run read-only audit against the local SQLite index offline.",
+    ),
+    json: bool = JSON_OPT,
+    verbose: bool = VERBOSE_OPT,
+    quiet: bool = QUIET_OPT,
+    profile: str = PROFILE_OPT,
+) -> None:
+    """Detect duplicate remote files (read-only audit by default)."""
+    state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    min_b = _parse_size_opt(state, "dedupe", min_size)
+    max_b = _parse_size_opt(state, "dedupe", max_size)
+    if trash_duplicates and cache:
+        emit_fail(
+            state,
+            "dedupe",
+            UsageError("--cache is read-only and cannot be combined with --trash-duplicates"),
+        )
+    if trash_duplicates and not yes and not dry_run:
+        emit_fail(
+            state,
+            "dedupe",
+            UsageError("refusing to trash duplicates without --yes (or preview with --dry-run)"),
+        )
+    if cache:
+        try:
+            report = MetadataIndex(state.profile).dedupe(
+                remote, by=by, keep=keep, min_size=min_b, max_size=max_b
+            )
+        except O2CloudError as exc:
+            emit_fail(state, "dedupe", exc)
+            return
+        emit_ok(state, "dedupe", report)
+        return
+    run(
+        state,
+        "dedupe",
+        lambda svc: svc.dedupe(
+            remote,
+            by=by,
+            keep=keep,
+            trash_duplicates=trash_duplicates,
+            dry_run=dry_run,
+            min_size=min_b,
+            max_size=max_b,
+        ),
+    )
 
 
 def register(app: typer.Typer) -> None:
@@ -554,6 +691,7 @@ def register(app: typer.Typer) -> None:
     app.command("tree")(tree)
     app.command("stat")(stat)
     app.command("du")(du)
+    app.command("dedupe")(dedupe)
     app.command("cat")(cat)
     app.command("url")(url)
     app.command("verify")(verify)
@@ -572,6 +710,7 @@ __all__ = [
     "tree",
     "stat",
     "du",
+    "dedupe",
     "cat",
     "url",
     "verify",

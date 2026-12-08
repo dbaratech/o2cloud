@@ -72,21 +72,76 @@ ASYNC_UPLOAD_THRESHOLD_BYTES = 50 * 1024 * 1024  # 50 MiB
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"^bytes\s+(?:\d+-\d+|\*)/(\d+)$", flags=re.IGNORECASE)
 
 
-class _ProgressReader:
-    """Binary file wrapper that reports cumulative bytes read while streaming."""
+class BandwidthLimiter:
+    """Thread-safe byte token-bucket limiter shared across concurrent transfers."""
 
-    def __init__(self, fh: IO[bytes], total: int, callback: ProgressCallback) -> None:
+    def __init__(
+        self,
+        bytes_per_sec: int,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._rate = float(bytes_per_sec) if bytes_per_sec > 0 else 0.0
+        self._capacity = max(self._rate, 65536.0) if self._rate > 0 else 0.0
+        self._tokens = self._capacity
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._last: float | None = None
+
+    @property
+    def bytes_per_sec(self) -> int:
+        return int(self._rate)
+
+    def consume(self, nbytes: int) -> None:
+        if self._rate <= 0 or nbytes <= 0:
+            return
+        wait = 0.0
+        with self._lock:
+            now = self._clock()
+            if self._last is not None:
+                elapsed = max(0.0, now - self._last)
+                self._tokens = min(self._capacity, self._tokens + elapsed * self._rate)
+            self._last = now
+            self._tokens -= float(nbytes)
+            if self._tokens < 0:
+                wait = -self._tokens / self._rate
+        if wait > 0:
+            self._sleep(wait)
+
+
+class _ProgressReader:
+    """Binary file wrapper reporting cumulative bytes read and enforcing bandwidth limits."""
+
+    def __init__(
+        self,
+        fh: IO[bytes],
+        total: int,
+        callback: ProgressCallback | None = None,
+        *,
+        bw_limiter: BandwidthLimiter | None = None,
+    ) -> None:
         self._fh = fh
         self._total = total
         self._callback = callback
+        self._bw_limiter = bw_limiter
         self._read = 0
-        self._callback(0, total)
+        if self._callback is not None:
+            self._callback(0, total)
 
     def read(self, size: int = -1) -> bytes:
-        chunk = self._fh.read(size)
+        read_size = size
+        if self._bw_limiter is not None and self._bw_limiter.bytes_per_sec > 0:
+            cap = max(8192, min(65536, self._bw_limiter.bytes_per_sec))
+            read_size = cap if read_size < 0 else min(read_size, cap)
+        chunk = self._fh.read(read_size)
         if chunk:
+            if self._bw_limiter is not None:
+                self._bw_limiter.consume(len(chunk))
             self._read += len(chunk)
-            self._callback(self._read, self._total)
+            if self._callback is not None:
+                self._callback(self._read, self._total)
         return chunk
 
 
@@ -189,6 +244,7 @@ class SapiClient:
         *,
         transport: httpx.BaseTransport | None = None,
         upload_transport: httpx.BaseTransport | None = None,
+        bwlimit_bytes_per_sec: int | None = None,
         _clock: Callable[[], float] = time.monotonic,
         _sleep: Callable[[float], None] | None = None,
     ) -> None:
@@ -196,10 +252,17 @@ class SapiClient:
         self.secrets = secret_store
         self._sapi_base = config.base_url.rstrip("/") + "/sapi"
         self._upload_url = config.upload_base_url.rstrip("/") + "/sapi/upload"
+        self._clock = _clock
+        self._sleep_fn = _sleep if _sleep is not None else _default_sleep
         self._limiter = _RateLimiter(
             config.request_rate_per_sec,
             clock=_clock,
-            sleep=_sleep if _sleep is not None else _default_sleep,
+            sleep=self._sleep_fn,
+        )
+        self._bw_limiter: BandwidthLimiter | None = (
+            BandwidthLimiter(bwlimit_bytes_per_sec, clock=_clock, sleep=self._sleep_fn)
+            if bwlimit_bytes_per_sec and bwlimit_bytes_per_sec > 0
+            else None
         )
         self._cookie_lock = threading.Lock()
         # HTTP/2 is intentionally OFF: the ``h2`` extra is not a hard dependency,
@@ -216,6 +279,15 @@ class SapiClient:
             timeout=httpx.Timeout(300.0, connect=10.0),
             transport=upload_transport,
         )
+
+    def set_bandwidth_limit(self, bytes_per_sec: int | None) -> None:
+        """Enable or clear shared byte-throughput throttling on transfers."""
+        if bytes_per_sec is None or bytes_per_sec <= 0:
+            self._bw_limiter = None
+        else:
+            self._bw_limiter = BandwidthLimiter(
+                bytes_per_sec, clock=self._clock, sleep=self._sleep_fn
+            )
 
     # --- headers / auth ---------------------------------------------------
     def _device_id_header(self) -> str:
@@ -464,7 +536,11 @@ class SapiClient:
         _log.debug("SAPI upload %s (%d bytes)", name, size)
         try:
             with source.open("rb") as fh:
-                reader: Any = _ProgressReader(fh, size, on_progress) if on_progress else fh
+                reader: Any = (
+                    _ProgressReader(fh, size, on_progress, bw_limiter=self._bw_limiter)
+                    if (on_progress is not None or self._bw_limiter is not None)
+                    else fh
+                )
                 files = {UPLOAD_PART_FILE: (name, reader, "application/octet-stream")}
                 data = {UPLOAD_PART_METADATA: _json_dumps({"data": inner})}
                 response = self._upload_client.post(
@@ -572,6 +648,8 @@ class SapiClient:
                 self._check_download_status(response.status_code, resolved)
                 for chunk in response.iter_bytes(chunk_size=chunk_size):
                     if chunk:
+                        if self._bw_limiter is not None:
+                            self._bw_limiter.consume(len(chunk))
                         out.write(chunk)
                         written += len(chunk)
             out.flush()
@@ -632,6 +710,8 @@ class SapiClient:
                     tmp_path = Path(tmp.name)
                     for chunk in response.iter_bytes(chunk_size=chunk_size):
                         if chunk:
+                            if self._bw_limiter is not None:
+                                self._bw_limiter.consume(len(chunk))
                             tmp.write(chunk)
                             written += len(chunk)
                             if on_progress is not None:
@@ -704,6 +784,8 @@ class SapiClient:
                 with part_path.open(mode) as fh:
                     for chunk in response.iter_bytes(chunk_size=chunk_size):
                         if chunk:
+                            if self._bw_limiter is not None:
+                                self._bw_limiter.consume(len(chunk))
                             fh.write(chunk)
                             written += len(chunk)
                             if on_progress is not None:
@@ -742,6 +824,7 @@ def _json_dumps(value: dict[str, Any]) -> str:
 
 __all__ = [
     "SapiClient",
+    "BandwidthLimiter",
     "UPLOAD_PART_FILE",
     "UPLOAD_PART_METADATA",
     "MAX_UPLOAD_SIZE_BYTES",

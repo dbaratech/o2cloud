@@ -81,28 +81,63 @@ MobileConnect — not reproducible headless; see `apk-analysis.md`). So:
 Pattern: human logs in → export `O2CLOUD_COOKIE`/`O2CLOUD_TOKEN` into the agent's environment →
 agent runs until it sees `exit 2` → agent signals for a fresh login.
 
-## 6. Command cheatsheet (all except `cat` accept `--json`)
+## 6. Native MCP server (`o2cloud mcp`)
+
+For MCP-capable clients (Claude Desktop/Code, Cursor, Gemini CLI, Codex, etc.), `o2cloud` includes a
+zero-dependency JSON-RPC 2.0 `stdio` MCP server that talks directly to `O2CloudService` in-process:
+
+```json
+{
+  "mcpServers": {
+    "o2cloud": {
+      "command": "o2cloud",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+- **Read-only by default:** only inspection tools (`whoami`, `quota`, `ls`, `tree`, `stat`, `du`,
+  `search`, `dedupe`, `index_status`, `labels`, `url`, `verify`, `share_list`, `trash_ls`, `doctor`)
+  and resources (`o2cloud://quota`, `o2cloud://root`, `o2cloud://labels`) are exposed.
+- **Opt-in mutations:** pass `--allow-write` to unlock `mkdir`, `upload`, `download`, `mv`, `cp`,
+  `share_create`, and `trash_restore`; pass `--allow-delete` to unlock `rm`, `share_revoke`, and
+  `trash_empty` (which still requires `confirm: true`).
+- **Offline cache support:** pass `"cache": true` to `o2cloud_search`, `o2cloud_du`, or
+  `o2cloud_dedupe` (or call `o2cloud_index_status`) to query the local SQLite index with zero SAPI
+  traffic.
+- **Inspect active tools:** `o2cloud mcp --list-tools --json` prints the exact schema list enabled
+  for the selected flags.
+- **Clean stdio stream:** stdout carries only newline-delimited JSON-RPC 2.0 messages; all logs go
+  to stderr with secret redaction active.
+
+## 7. Command cheatsheet (all except `cat`, `tui`, `mcp`, `serve webdav` accept `--json`)
 
 - **Auth & diagnostics:** `login [--import-cookie <hdr|->] [--verify]` · `logout` · `whoami` ·
   `doctor [--online|--offline]`
-- **Account & usage:** `account` · `quota [--counts]` · `du [remote] [-L N]` ·
+- **Account & usage:** `account` · `quota [--counts]` · `du [remote] [-L N] [--cache]` ·
+  `dedupe [remote] [--by etag|name-size|name|size] [--keep …] [--cache] [--trash-duplicates --yes] [--dry-run]` ·
   `labels [--shared/--no-shared]`
 - **Browse & inspect:** `ls [remote] [--sort name|size|date] [--reverse] [--type …] [--min-size …] [--max-size …] [--no-detail]` ·
   `tree [remote] [-L N] [--type …] [--no-detail]` · `stat <remote>` · `url <remote>` ·
   `cat <remote>` *(raw bytes to stdout; rejects `--json`)* ·
-  `search <query> [--in <folder>] [--type …] [--glob] [--min-size …] [--max-size …]` ·
+  `search <query> [--in <folder>] [--type …] [--glob] [--min-size …] [--max-size …] [--cache]` ·
   `verify <local> <remote> [-x <glob>…]` *(read-only diff; exit `4` on mismatch)*
-- **Transfers & mutations:** `upload <local…> [--to <remote>] [-r] [--dry-run] [-x <glob>…] [-j 1..8]` ·
-  `download <remote…> [--to <local>] [-r] [--resume] [--dry-run] [-x <glob>…] [-j 1..8]` ·
+- **Transfers & mutations:** `upload <local…> [--to <remote>] [-r] [--dry-run] [-x <glob>…] [-j 1..8] [--bwlimit 10M]` ·
+  `download <remote…> [--to <local>] [-r] [--resume] [--dry-run] [-x <glob>…] [-j 1..8] [--bwlimit 10M]` ·
   `mkdir <remote> [-p]` · `mv <src> <dst>` · `cp <src> <dst> [-r]` · `rm <remote> [--permanent]`
-- **Sync:** `sync <local> <remote> [--up|--down|--two-way] [--dry-run] [--delete] [--prefer-local|--prefer-remote] [-x <glob>…] [--ignore-file …|--no-ignore-file] [--min-size …] [--max-size …] [-j 1..8] [--status|--reset-baseline]`
+- **Sync:** `sync <local> <remote> [--up|--down|--two-way] [--dry-run] [--delete] [--prefer-local|--prefer-remote] [-x <glob>…] [--ignore-file …|--no-ignore-file] [--min-size …] [--max-size …] [-j 1..8] [--bwlimit 10M] [--watch --interval 60 --max-runs N] [--status|--reset-baseline]`
+- **Index, TUI, WebDAV & MCP:** `index refresh [remote] | status | clear | search | du | dedupe` ·
+  `tui [remote] [--cache] [--read-only] [--sort size|name|date] [--snapshot]` ·
+  `serve webdav [--host 127.0.0.1] [--port 8080] [--read-only] [--auth-user …] [--bwlimit …]` ·
+  `mcp [--allow-write] [--allow-delete] [--list-tools]`
 - **Share, trash & config:** `share create <remote> [-d <desc>] [--expires …] | list [-t media|folder] | revoke <id>` ·
   `trash ls [-t …] | restore <id> | empty --yes` ·
   `config get [key] | set <key> <val> | unset <key> | profiles`
 
 Multi-source `upload`/`download` require `--to`. Conflict flags: `--force` / `--skip` / `--rename`.
 
-## 7. Gotchas
+## 8. Gotchas
 - **`ls` names:** `ls`/`tree` resolve file names by default (a batch detail call). For maximum
   speed on huge folders where you only need ids, pass **`--no-detail`** (files then list by `id`).
 - **Pre-flight health check:** run `o2cloud doctor --json` before long unattended pipelines to verify

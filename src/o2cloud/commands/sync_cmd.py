@@ -8,11 +8,20 @@ as endpoint-independent CLI logic; execution runs through the three-way
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import typer
 
-from ..errors import ConflictError, NotFoundError, O2CloudError, PartialBatchError, UsageError
+from ..errors import (
+    AuthError,
+    ConflictError,
+    NotFoundError,
+    O2CloudError,
+    PartialBatchError,
+    UsageError,
+)
 from ..output import parse_size
 from ..progress import make_transfer_progress
 from ..service import O2CloudService
@@ -26,13 +35,16 @@ from ..sync import (
     sync_status,
 )
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
-from ._run import run
+from ._run import build_service, run
 
 _DIRECTIONS = {
     "up": SyncDirection.UP,
     "down": SyncDirection.DOWN,
     "two-way": SyncDirection.TWO_WAY,
 }
+
+# Module-level sleep hook so unit tests can run `--watch` without real delays.
+_watch_sleep: Callable[[float], None] = time.sleep
 
 
 def sync(
@@ -70,7 +82,25 @@ def sync(
     max_size: str | None = typer.Option(
         None, "--max-size", help="Skip files larger than this size (e.g. 100M, 2GiB)."
     ),
+    bwlimit: str | None = typer.Option(
+        None, "--bwlimit", help="Limit transfer bandwidth per second (e.g. 5M, 500K)."
+    ),
     jobs: int = typer.Option(1, "--jobs", "-j", help="Concurrent sync actions (1-8; default: 1)."),
+    watch: bool = typer.Option(
+        False,
+        "--watch",
+        help="Continuously poll and sync at --interval seconds (stops cleanly on auth expiry).",
+    ),
+    interval: float = typer.Option(
+        60.0,
+        "--interval",
+        help="Seconds between sync cycles when --watch is enabled.",
+    ),
+    max_runs: int | None = typer.Option(
+        None,
+        "--max-runs",
+        help="Stop --watch after N sync cycles (omit to run until Ctrl-C or auth expiry).",
+    ),
     status: bool = typer.Option(
         False,
         "--status",
@@ -94,6 +124,16 @@ def sync(
             "sync",
             UsageError("--status and --reset-baseline are mutually exclusive"),
         )
+    if watch and (status or reset_baseline_flag):
+        emit_fail(
+            state,
+            "sync",
+            UsageError("--watch cannot be combined with --status or --reset-baseline"),
+        )
+    if interval <= 0:
+        emit_fail(state, "sync", UsageError("--interval must be > 0"))
+    if max_runs is not None and max_runs < 1:
+        emit_fail(state, "sync", UsageError("--max-runs must be >= 1"))
     if status:
         info = sync_status(local, remote, profile=state.profile)
         human = (
@@ -136,6 +176,9 @@ def sync(
     try:
         min_bytes = parse_size(min_size) if min_size is not None else None
         max_bytes = parse_size(max_size) if max_size is not None else None
+        bw_bytes = parse_size(bwlimit) if bwlimit is not None else None
+        if bw_bytes is not None and bw_bytes <= 0:
+            raise UsageError("--bwlimit must be > 0")
     except O2CloudError as exc:
         emit_fail(state, "sync", exc)
         return
@@ -160,7 +203,8 @@ def sync(
     else:
         resolution = ConflictResolution.NONE
 
-    def _op(svc: O2CloudService) -> dict[str, object]:
+    def _run_once(svc: O2CloudService) -> dict[str, object]:
+        svc.set_bandwidth_limit(bw_bytes)
         engine = SyncEngine(svc, profile=state.profile)
         with make_transfer_progress(state) as progress:
             plan = engine.run(
@@ -193,7 +237,47 @@ def sync(
                 )
         return result
 
-    run(state, "sync", _op)
+    if not watch:
+        run(state, "sync", _run_once)
+        return
+
+    # Watch loop: keep polling until max_runs, Ctrl-C, or AuthError (exit 2).
+    runs: list[dict[str, object]] = []
+    cycle = 0
+    try:
+        while max_runs is None or cycle < max_runs:
+            cycle += 1
+            svc = build_service(state)
+            try:
+                res = _run_once(svc)
+                res["cycle"] = cycle
+                runs.append(res)
+            except AuthError as exc:
+                emit_fail(state, "sync", exc)
+                return
+            except O2CloudError as exc:
+                runs.append({"cycle": cycle, "error": exc.to_error_dict()})
+            finally:
+                svc.close()
+            if max_runs is not None and cycle >= max_runs:
+                break
+            _watch_sleep(interval)
+    except KeyboardInterrupt:
+        pass
+
+    summary: dict[str, object] = {
+        "watch": True,
+        "cycles": len(runs),
+        "interval": interval,
+        "direction": direction.value,
+        "runs": runs,
+    }
+    emit_ok(
+        state,
+        "sync",
+        summary,
+        human=f"sync --watch finished after {len(runs)} cycle(s) (interval={interval}s)",
+    )
 
 
 def register(app: typer.Typer) -> None:

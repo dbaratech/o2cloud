@@ -23,6 +23,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that exceed size filters from accidental `--delete`).
 - `o2cloud share create --description` (`-d`), `o2cloud share list --type media|folder`, and
   `o2cloud trash ls --type folder|file|picture|video|audio`.
+- Byte-throughput throttling (`--bwlimit`, e.g. `--bwlimit 5M`) via a shared thread-safe
+  `BandwidthLimiter` token bucket on `upload`, `download`, `sync`, and `serve webdav`.
+- `o2cloud dedupe [remote]` for duplicate file auditing (`--by etag|name-size|name|size`,
+  `--keep oldest|newest|shortest|first`, `--min-size`/`--max-size`, `--cache`) with optional safe
+  soft-delete cleanup (`--trash-duplicates --yes`, `--dry-run`).
+- Continuous polling sync (`o2cloud sync --watch [--interval 60] [--max-runs N]`), stopping cleanly
+  on `SIGINT` and halting immediately with exit `2` on `AuthError`.
+- Native zero-dependency JSON-RPC 2.0 `stdio` MCP server (`o2cloud mcp [--allow-write]
+  [--allow-delete] [--list-tools]`) exposing typed tools and `o2cloud://quota|root|labels`
+  resources (read-only by default, with offline SQLite `cache: true` support and zero stdout
+  pollution).
+- Per-profile local SQLite WAL metadata index (`o2cloud index refresh|status|clear|search|du|dedupe`
+  and `--cache` on `search`, `du`, `dedupe`, `tui`) storing strictly non-secret metadata under
+  `state_dir(profile)/index.db` (`0600` permissions, zero signed URLs or credentials).
+- Zero-dependency local RFC 4918 WebDAV bridge (`o2cloud serve webdav [--host 127.0.0.1]
+  [--port 8080] [--read-only] [--auth-user/--auth-password] [--cache-ttl] [--bwlimit]`),
+  supporting `OPTIONS`, `PROPFIND` (Depth 0/1), `GET`/`HEAD` (with HTTP `Range`), `PUT`, `MKCOL`,
+  `DELETE` (soft-delete), `MOVE`, and `COPY` for Finder, Nautilus, NAS tools, and `rclone`
+  (`crypt` / `chunker`).
+- Interactive `ncdu`-inspired Rich TUI disk-usage & file explorer (`o2cloud tui [remote]
+  [--cache] [--read-only] [--sort size|name|date] [--download-dir] [--snapshot]`) with proportional
+  usage bars, live filtering, metadata inspector, downloads, signed URLs, and confirmed soft-delete.
 
 ### Changed
 

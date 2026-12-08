@@ -8,9 +8,9 @@
 
 ## 1. Current snapshot
 
-- **Version:** `0.6.0` (`Development Status :: 3 - Alpha`; `P0`–`P5.4` in `v0.6.0`, `P6`–`P8` complete in `[Unreleased]` toward `v0.7.0`)
+- **Version:** `0.6.0` (`Development Status :: 3 - Alpha`; `P0`–`P5.4` in `v0.6.0`, `P6`–`P12` complete in `[Unreleased]` toward `v0.7.0`)
 - **Target:** Python 3.11+ · managed with `uv` · CI gate on Python 3.11 / 3.12 / 3.13 (`ruff check`, `ruff format --check`, `mypy src` strict, `pytest -q`)
-- **Local quality gate:** `ruff` clean · `mypy src` strict clean (38 files) · **277 unit tests passing** (+ 1 opt-in `@pytest.mark.live` read-only smoke test verified passing against live session, skipped by default) · **91% branch coverage**
+- **Local quality gate:** `ruff` clean · `mypy src` strict clean (46 files) · **298 unit tests passing** (+ 1 opt-in `@pytest.mark.live` read-only smoke test verified passing against live session, skipped by default) · **92% branch coverage**
 - **Verified live / against official web portal bundle:** browser-assisted login (`JSESSIONID` + `validationKey`), `quota`, `account`/`whoami`, hierarchical `ls`/`mkdir`/`rmdir` (`folder/root`, `folder?action=list&parentid=`, `media?action=get&folderid=&offset=`), all-4-type batch detail (`file`/`picture`/`video`/`audio`), byte-exact `upload` + `download`, folder `share` create/list/revoke, and official web-bundle payloads for `mv` (move + rename), `cp`, `rm` (soft/permanent), `trash` (`list`/`restore`/`empty`), and media-set `share`.
 - **Primary architectural constraint:** O2's IdP enforces SMS OTP (`acr_values=2`) and the mobile app's silent OAuth2 refresh secret is fetched dynamically at runtime ([`apk-analysis.md`](apk-analysis.md)). Re-authentication on session expiry remains human-in-the-loop via `o2cloud login`.
 
@@ -21,15 +21,19 @@
 | `login` (browser) | Complete | Confirmed | Mocked session/clock | Optional `[browser]` extra (Playwright); harvests httpOnly `JSESSIONID` + `validationKey` scoped to SAPI host |
 | `login --import-cookie` / `logout` / `whoami` | Complete | Confirmed | Unit + CLI | Unwraps raw cookie header or `Copy as cURL -b '...'`, supports stdin (`-`) + `--verify`; `--import-token` kept for compatibility |
 | `account` / `quota` | Complete | Confirmed | Unit + CLI | `profile?action=get`, `subscription/plan?action=get`, `media?action=get-storage-space`, optional `--counts` via `media/<type>?action=count` |
-| `ls` / `tree` / `du` | Complete | Confirmed live | Unit + CLI | `O(N)` `folder_id` traversal, all-4-type enrichment, `ls --sort/--reverse/--type/--min-size/--max-size`, `tree --max-depth/--type`, `du` rolled-up usage summary, folder-id cycle guard |
+| `ls` / `tree` / `du` | Complete | Confirmed live | Unit + CLI | `O(N)` `folder_id` traversal, all-4-type enrichment, `ls --sort/--reverse/--type/--min-size/--max-size`, `tree --max-depth/--type`, `du` rolled-up usage summary (`--cache` offline SQLite mode), folder-id cycle guard |
 | `stat` / `cat` / `url` / `verify` | Complete | Confirmed live | Unit + CLI | `stat` (with folder `date`/`parent_id` + bare numeric ids), `cat` (raw stdout stream), `url` (signed absolute download URL), `verify` (read-only local ↔ remote size/presence check) |
-| `upload` | Complete | Confirmed live | Unit + CLI | Per-folder atomic name cache (`--force` skips listing), `folderid`, `X-deviceid: web-…`, `acceptasynchronous=true` (>50 MiB), 4 GiB check, `stderr` progress bar, `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, collision-safe `--rename` |
-| `download` | Complete | Confirmed live | Unit + streaming + resume + recursive + dry-run + path-traversal | Folder-scoped lookup + sparse enrichment, `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, HTTP 2xx validation, atomic streaming write, `--resume`, `stderr` progress bar, path-traversal defense |
+| `upload` | Complete | Confirmed live | Unit + CLI | Per-folder atomic name cache (`--force` skips listing), `folderid`, `X-deviceid: web-…`, `acceptasynchronous=true` (>50 MiB), 4 GiB check, `stderr` progress bar, `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--bwlimit`, collision-safe `--rename` |
+| `download` | Complete | Confirmed live | Unit + streaming + resume + recursive + dry-run + path-traversal | Folder-scoped lookup + sparse enrichment, `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--bwlimit`, HTTP 2xx validation, atomic streaming write, `--resume`, `stderr` progress bar, path-traversal defense |
 | `mkdir` | Complete | Confirmed live | Unit (API + Service) | `POST /media/folder?action=save` with `parentid`, unwraps `data.folder`, supports `--parents` / `-p` |
 | `mv` / `cp` / `rm` | Complete | Confirmed (live + web bundle) | Unit + CLI | `mv` moves & renames files (`save-metadata`) and renames folders (`folder?action=save`); `cp` copies files and folders (`--recursive/-r`, self-copy guard, conflict policies); `rm` handles files (`softdelete=true` / `media?action=delete`), folders (`softdelete` / empty-200 `delete`), and bare numeric ids |
-| `search` | Complete (client-side) | Confirmed (no server endpoint) | Unit (API + Service + CLI) | Paginated client-side filter over enriched media items with `--in <folder>`, `--type`, `--glob`, and `--min-size`/`--max-size` |
+| `search` / `dedupe` | Complete (client-side + SQLite `--cache`) | Confirmed (no server endpoint) | Unit + CLI | Paginated client-side filter (`--in`, `--type`, `--glob`, `--min-size`/`--max-size`); duplicate detection (`--by etag\|name-size\|name\|size`, `--keep`, safe `--trash-duplicates --yes`, `--dry-run`); both support instant offline `--cache` |
 | `labels` | Complete (read-only) | Confirmed live | Unit (API + CLI) | Paginated `POST /label?action=get&shared_items=true` listing albums/labels (`--shared/--no-shared`) |
-| `sync` | Complete (mocked) | Unverified live | Diff + manifest + lock + `SyncEngine.run()` + filters + CLI | 3-way diff, verified per-action manifest commits, `--exclude`/`.o2cloudignore`, `--min-size`/`--max-size`, auto-skip internal `.o2cloud*.part`, `--jobs/-j`, offline `--status` & `--reset-baseline`, traversal guards, stale PID lock recovery, exits `4`/`8` |
+| `sync` | Complete (mocked) | Unverified live | Diff + manifest + lock + `SyncEngine.run()` + filters + watch + CLI | 3-way diff, verified per-action manifest commits, `--exclude`/`.o2cloudignore`, `--min-size`/`--max-size`, auto-skip internal `.o2cloud*.part`, `--jobs/-j`, `--bwlimit`, `--watch` (`--interval`/`--max-runs`, clean SIGINT, exit `2` on auth expiry), offline `--status` & `--reset-baseline`, traversal guards, stale PID lock recovery, exits `4`/`8` |
+| `index` (`refresh`/`status`/`clear`/`search`/`du`/`dedupe`) | Complete | Confirmed (uses `tree`) | Unit + CLI (100% offline verified) | Per-profile SQLite WAL cache (`state_dir/index.db`, `0600` perms, zero secrets/signed URLs stored, escaped LIKE subtree queries); powers `--cache` on `search`/`du`/`dedupe`/`tui` and MCP offline tools |
+| `mcp` (JSON-RPC 2.0 `stdio`) | Complete | Confirmed (wraps `O2CloudService`) | Unit + CLI (98% cov) | Zero-dependency MCP server: read-only by default, explicit `--allow-write` / `--allow-delete`, `--list-tools`, `resources` (`o2cloud://quota\|root\|labels`), offline SQLite cache support, zero stdout pollution |
+| `serve webdav` (RFC 4918) | Complete | Confirmed (wraps `O2CloudService`) | Unit + CLI | Zero-dependency local WebDAV bridge (`127.0.0.1` default, `OPTIONS`/`PROPFIND`/`GET`/`HEAD`+Range/`PUT`/`MKCOL`/`DELETE` soft-delete/`MOVE`/`COPY`, Basic Auth, `--read-only`, TTL cache, `--bwlimit`); compatible with Finder, NAS, and `rclone` (`crypt`/`chunker`) |
+| `tui` (`ncdu`-style Rich explorer) | Complete | Confirmed (live & `--cache`) | Unit + CLI (93% cov) | Pure MVC Rich TUI with proportional usage bars, keyboard navigation, sort/filter/inspector/help, download, signed URL, confirmed soft-delete (`--read-only` guard), `--cache`, and `--snapshot` |
 | `share` (`list`/`create`/`revoke`) | Complete | Confirmed (live folders + web bundle media sets) | Unit + CLI | Supports media sets (`--description/-d`) and shared folders (`link/folder`, `link`), `share list --type media\|folder` |
 | `trash` (`ls`/`restore`/`empty`) | Complete | Confirmed (live list + web bundle restore/empty) | Unit + CLI | Cursor-paginated `POST /media/trash?action=get`, `trash ls --type`, auto-dispatched media/folder `restore`, single-call `action=empty`, `--yes` guard |
 | `config` (`get`/`set`/`unset`/`profiles`) | Complete | N/A (local) | Unit + CLI | Per-profile TOML + `O2CLOUD_*` env precedence, `unset` override removal, profile discovery |
@@ -203,3 +207,48 @@ Bugs that cause data/manifest corruption, silent failures, or break the frozen `
 
 - [x] **P8.1 — Sync `ARCHITECTURE.md`, `agent-usage.md`, `testing.md`, `README.md`, `CHANGELOG.md`, `roadmap.md`, and CLI `--help`**
 - [x] **P8.2 — Edge-case unit-test hardening (`tests/test_edge_cases.py`)**
+
+### P9 — Bandwidth throttling, duplicate auditing & watch-mode sync
+
+- [x] **P9.1 — Byte-throughput throttling (`--bwlimit`) across `upload`, `download`, and `sync`**
+  - *Files:* `src/o2cloud/api/client.py`, `src/o2cloud/service.py`, `src/o2cloud/sync.py`, `src/o2cloud/commands/files_cmd.py`, `src/o2cloud/commands/sync_cmd.py`, `tests/test_p9.py`
+  - Add a thread-safe byte token-bucket limiter (`BandwidthLimiter`) driven by `parse_size` (e.g. `--bwlimit 5M`, `--bwlimit 500K`), applied cleanly to streaming uploads (`_ProgressReader`) and streaming downloads (`stream_download_url` / resumable downloads) and shared across concurrent `--jobs`.
+
+- [x] **P9.2 — Duplicate file detection & safe cleanup (`o2cloud dedupe`)**
+  - *Files:* `src/o2cloud/service.py`, `src/o2cloud/commands/files_cmd.py`, `src/o2cloud/output.py`, `tests/test_p9.py`
+  - Group duplicates by `--by etag|size|name|name-size` (read-only audit by default), report wasted bytes, and optionally move redundant copies to trash (`--trash-duplicates --yes` + `--keep oldest|newest|shortest|first`, `--dry-run`).
+
+- [x] **P9.3 — Continuous polling sync (`o2cloud sync --watch`)**
+  - *Files:* `src/o2cloud/commands/sync_cmd.py`, `src/o2cloud/sync.py`, `tests/test_p9.py`
+  - Poll at `--interval <seconds>` (default `60`, optional `--max-runs`), stop cleanly on `SIGINT` and stop immediately with exit `2` on `AuthError` (session expiry).
+
+### P10 — Native MCP server for AI agents (`o2cloud mcp`)
+
+- [x] **P10.1 — Zero-dependency JSON-RPC 2.0 `stdio` MCP server (`o2cloud mcp`)**
+  - *Files:* `src/o2cloud/mcp_server.py`, `src/o2cloud/commands/mcp_cmd.py`, `src/o2cloud/cli.py`, `tests/test_mcp.py`
+  - Implement MCP `stdio` transport (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`) directly over `O2CloudService`, plus `o2cloud_index_status` and offline `cache: true` support on `du`/`search`/`dedupe`.
+  - Safe by default: **read-only enabled by default** (exposing only read-only tools); explicit `--allow-write` and `--allow-delete` unlock mutating/destructive tools. All logs strictly on `stderr`; secret redaction preserved.
+
+### P11 — Local SQLite metadata index & WebDAV bridge
+
+- [x] **P11.1 — Per-profile SQLite WAL metadata cache (`o2cloud index` + `--cache`)**
+  - *Files:* `src/o2cloud/index.py`, `src/o2cloud/commands/index_cmd.py`, `src/o2cloud/commands/files_cmd.py`, `src/o2cloud/cli.py`, `tests/test_index.py`
+  - Store strictly non-secret folder/media metadata (never persisting signed URLs or tokens; `0600` file permissions) in `state_dir(profile)/index.db` (SQLite WAL mode).
+  - Expose `o2cloud index refresh|status|clear|search|du|dedupe` and `--cache` on `search`, `du`, and `dedupe` for sub-millisecond offline queries on large accounts.
+
+- [x] **P11.2 — Local RFC 4918 WebDAV bridge (`o2cloud serve webdav`)**
+  - *Files:* `src/o2cloud/webdav.py`, `src/o2cloud/commands/serve_cmd.py`, `src/o2cloud/cli.py`, `tests/test_webdav.py`
+  - Implement a zero-dependency WebDAV handler (`OPTIONS`, `PROPFIND` Depth 0/1, `GET`/`HEAD` with HTTP `Range`, `PUT`, `MKCOL`, `DELETE` soft-delete, `MOVE`, `COPY`) served over `ThreadingHTTPServer`, bound to `127.0.0.1` by default, with optional `--read-only`, `--auth-user`/`--auth-password` (constant-time comparison), `--bwlimit`, and TTL metadata cache. Unlocks Finder, Nautilus, Duplicati, and `rclone` (including `rclone crypt` and `rclone chunker`).
+
+### P12 — Interactive Rich TUI disk-usage & file explorer (`o2cloud tui`)
+
+- [x] **P12.1 — `ncdu`-inspired interactive terminal UI (`o2cloud tui [remote]`)**
+  - *Files:* `src/o2cloud/tui.py`, `src/o2cloud/commands/tui_cmd.py`, `src/o2cloud/cli.py`, `tests/test_tui.py`
+  - Pure `TuiState` + Rich renderer + raw-key loop (`↑`/`↓`/`j`/`k`, `Enter`/`Backspace`, proportional size bars, sort cycling `s`/`r`, live filter `/`, metadata inspector `i`, download `d`, signed URL `u`, confirmed soft-delete `D` disabled under `--read-only`, help `?`, `--snapshot`, and `--cache` support).
+
+### Explicitly out of scope (by design)
+
+- **Native FUSE mount (`o2cloud mount`):** requires fragile OS kernel drivers (`macFUSE`/WinFSP/FUSE3); covered cleanly via `o2cloud serve webdav` + Finder / `rclone mount`.
+- **Proprietary client-side encryption (`crypt`) or >4 GiB file splitting (`chunker`):** avoids custom format lock-in and crypto liability; stack audited `rclone crypt` / `rclone chunker` over `o2cloud serve webdav` instead.
+- **Embedded Web GUI / photo gallery:** duplicates `cloud.o2online.es` and dilutes the lightweight CLI/agent focus.
+- **Unverified Movistar Cloud preset:** keep configurable via `config set base_url/upload_base_url/oidc_*` until real `micloud.movistar.es` endpoints are observed.

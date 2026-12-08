@@ -539,6 +539,40 @@ def _human_trash(items: list[dict[str, Any]]) -> str:
     return _format_table(["ID", "TYPE", "NAME"], rows)
 
 
+def _human_dedupe(data: dict[str, Any]) -> str:
+    path = data.get("path", "/")
+    by = data.get("by", "etag")
+    groups = data.get("groups", [])
+    dup_count = data.get("duplicate_files", 0)
+    wasted = format_bytes(data.get("wasted_bytes", 0))
+    lines = [
+        f"dedupe {path} (by={by}, groups={len(groups)}, duplicates={dup_count}, "
+        f"reclaimable={wasted})"
+    ]
+    if not groups:
+        lines.append("No duplicates found.")
+        return "\n".join(lines)
+    rows: list[list[str]] = []
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        keep = g.get("keep", {})
+        dups = g.get("duplicates", [])
+        keep_path = keep.get("path") or keep.get("name") or keep.get("id") or ""
+        for d in dups:
+            if not isinstance(d, dict):
+                continue
+            dup_path = d.get("path") or d.get("name") or d.get("id") or ""
+            rows.append([format_bytes(d.get("size")), str(keep_path), str(dup_path)])
+    if rows:
+        lines.append("")
+        lines.append(_format_table(["SIZE", "KEEP", "DUPLICATE"], rows, right_align=frozenset({0})))
+    trashed = data.get("trashed", 0)
+    if trashed:
+        lines.append(f"Moved {trashed} duplicate(s) to trash.")
+    return "\n".join(lines)
+
+
 def _human_repr(data: Any, *, command: str | None = None) -> str:
     if isinstance(data, str):
         return data
@@ -554,6 +588,8 @@ def _human_repr(data: Any, *, command: str | None = None) -> str:
         return _human_quota(data)
     if command == "du" and isinstance(data, dict):
         return _human_du(data)
+    if command == "dedupe" and isinstance(data, dict):
+        return _human_dedupe(data)
     if command == "labels" and isinstance(data, list):
         return _human_labels([x for x in data if isinstance(x, dict)])
     if command == "share":

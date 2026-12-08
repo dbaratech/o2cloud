@@ -29,18 +29,22 @@ Python ≥ 3.11 · `httpx` (transport) · `typer` + `rich` (CLI) · `pydantic` /
 ```
 src/o2cloud/
   cli.py                 Typer app: global --json/--verbose/--quiet/--profile/--version, help, wiring
-  commands/              one module per command group (auth, account, files, sync, share, trash, labels, config, doctor)
-  service.py             use-case orchestration (list/tree/du/verify/cat/url/upload/download/cp/mv/rm, conflict policy)
-  sync.py, paths.py      three-way sync engine (exclusions, size filters, lock, manifest); remote-path <-> folder-id resolution
+  commands/              one module per command group (auth, account, files, sync, share, trash, labels, config, doctor, index, mcp, serve, tui)
+  service.py             use-case orchestration (list/tree/du/dedupe/verify/cat/url/upload/download/cp/mv/rm, conflict policy)
+  sync.py, paths.py      three-way sync engine (exclusions, size filters, watch, lock, manifest); remote-path <-> folder-id resolution
+  index.py               per-profile SQLite WAL metadata cache (0600 perms, zero secrets/URLs) for offline search/du/dedupe/tui/MCP
+  mcp_server.py          zero-dependency JSON-RPC 2.0 stdio MCP server (read-only by default; --allow-write / --allow-delete)
+  webdav.py              zero-dependency RFC 4918 local WebDAV bridge (ThreadingHTTPServer + decoupled WebDavApp)
+  tui.py                 pure MVC Rich ncdu-style interactive explorer & disk-usage analyzer
   api/                   SAPI client + typed models
-    client.py            httpx transport: auth, rate limiter, envelope parsing, retry, error mapping, streaming download/upload
+    client.py            httpx transport: auth, rate & bandwidth limiters, envelope parsing, retry, error mapping, streaming download/upload
     auth.py quota.py media.py folders.py labels.py trash.py share.py   resource wrappers
     models.py            pydantic models (extra="allow" — tolerant to sparse or richer real responses)
   auth/
     oidc.py              login orchestration + validationKey/cookie extraction and persistence
     browser.py           Playwright browser-assisted login (optional; harvests httpOnly JSESSIONID)
   config.py secrets.py session.py logging.py errors.py output.py progress.py state.py   infrastructure
-tests/                   unit tests (mocked SAPI via respx; fake browser) — no live network in CI
+tests/                   unit tests (mocked SAPI via respx; fake browser; headless TUI/MCP/WebDAV/SQLite) — no live network in CI
 docs/                    architecture, roadmap, API reference, APK analysis, agent usage, and testing guides
 ```
 
@@ -113,9 +117,11 @@ needs a human for the SMS step. See [`testing.md`](testing.md).
 ## 12. Security considerations
 
 Secrets live in the keyring or environment only, never in files or logs (a redacting log filter plus
-envelope redaction enforce this). TLS verification is on (httpx default). Download filenames are
-sanitized to a basename confined to the destination directory (path-traversal defense). No
-`shell=True`, `eval`, or `pickle`. See [`../SECURITY.md`](../SECURITY.md).
+envelope redaction enforce this; the local SQLite `index.db` uses `0600` permissions and strips
+signed download URLs so zero tokens touch disk). TLS verification is on (httpx default). Download
+filenames and WebDAV paths reject `..` traversal and confine writes to the destination directory.
+`o2cloud mcp` is read-only by default and `o2cloud serve webdav` binds to `127.0.0.1` by default.
+No `shell=True`, `eval`, or `pickle`. See [`../SECURITY.md`](../SECURITY.md).
 
 ## 13. Distribution
 

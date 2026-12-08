@@ -17,10 +17,14 @@ from .commands import (
     config_cmd,
     doctor_cmd,
     files_cmd,
+    index_cmd,
     labels_cmd,
+    mcp_cmd,
+    serve_cmd,
     share_cmd,
     sync_cmd,
     trash_cmd,
+    tui_cmd,
 )
 from .commands._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT
 from .logging import setup_logging
@@ -52,10 +56,15 @@ app = typer.Typer(
         "  o2cloud quota --counts        # storage usage + item counts\n"
         "  o2cloud ls / --sort size      # list root sorted by size\n"
         "  o2cloud du / --max-depth 1    # storage breakdown by subfolder\n"
-        "  o2cloud upload ./photos --to / --recursive --dry-run\n"
+        "  o2cloud tui /                 # interactive ncdu-style storage explorer\n"
+        "  o2cloud dedupe / --by etag    # audit duplicate files & wasted bytes\n"
+        "  o2cloud index refresh /       # build local SQLite WAL cache for --cache\n"
+        "  o2cloud upload ./photos --to / --recursive --bwlimit 10M --dry-run\n"
         "  o2cloud download /photos --to ./ --recursive --resume\n"
         "  o2cloud verify ./backup /backup --exclude '*.tmp'\n"
-        "  o2cloud sync ./backup /backup --two-way --dry-run\n"
+        "  o2cloud sync ./backup /backup --two-way --watch --interval 120\n"
+        "  o2cloud serve webdav --read-only  # mount via Finder / rclone on 127.0.0.1:8080\n"
+        "  o2cloud mcp                   # JSON-RPC stdio MCP server (read-only by default)\n"
         "  o2cloud quota --json          # machine-readable (for agents/scripts)\n\n"
         "[bold]Exit codes[/bold]  0 ok · 1 usage · 2 auth · 3 not-found · 4 conflict · "
         "5 network · 6 rate-limited · 7 quota · 8 partial-batch\n\n"
@@ -101,6 +110,10 @@ trash_cmd.register(app)
 labels_cmd.register(app)
 config_cmd.register(app)
 doctor_cmd.register(app)
+index_cmd.register(app)
+mcp_cmd.register(app)
+serve_cmd.register(app)
+tui_cmd.register(app)
 
 
 if __name__ == "__main__":  # pragma: no cover

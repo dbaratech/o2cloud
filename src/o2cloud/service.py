@@ -100,7 +100,115 @@ def _unique_name(name: str, exists: Callable[[str], bool], *, max_attempts: int 
 _VALID_LS_TYPES = frozenset({"folder", "file", "picture", "video", "audio"})
 _VALID_MEDIA_TYPES = frozenset({"file", "picture", "video", "audio"})
 _VALID_SORT_KEYS = frozenset({"name", "size", "date"})
+_VALID_DEDUPE_BY = frozenset({"etag", "name-size", "name", "size"})
+_VALID_DEDUPE_KEEP = frozenset({"oldest", "newest", "shortest", "first"})
 MAX_CONCURRENT_JOBS = 8
+
+
+def compute_dedupe_report(
+    entries: Sequence[MediaItem],
+    *,
+    remote: str = "/",
+    by: str = "etag",
+    keep: str = "oldest",
+    min_size: int | None = None,
+    max_size: int | None = None,
+) -> dict[str, Any]:
+    """Group duplicate non-folder items using pure metadata rules (shared by live & index)."""
+    if by not in _VALID_DEDUPE_BY:
+        raise UsageError(f"invalid --by value {by!r} (choose from: etag, name-size, name, size)")
+    if keep not in _VALID_DEDUPE_KEEP:
+        raise UsageError(
+            f"invalid --keep value {keep!r} (choose from: oldest, newest, shortest, first)"
+        )
+    if min_size is not None and max_size is not None and min_size > max_size:
+        raise UsageError("--min-size cannot exceed --max-size")
+
+    norm = normalize_remote(remote)
+    buckets: dict[str, list[MediaItem]] = {}
+    scanned = 0
+    skipped_missing_key = 0
+
+    for entry in entries:
+        if entry.mediatype == "folder":
+            continue
+        if not matches_size(entry.size, min_size=min_size, max_size=max_size):
+            continue
+        scanned += 1
+        key: str | None
+        if by == "etag":
+            key = f"etag:{entry.etag}" if entry.etag else None
+        elif by == "name-size":
+            key = (
+                f"name-size:{entry.name.casefold()}:{entry.size}"
+                if (entry.name and entry.size is not None)
+                else None
+            )
+        elif by == "name":
+            key = f"name:{entry.name.casefold()}" if entry.name else None
+        else:  # size
+            key = f"size:{entry.size}" if entry.size is not None else None
+
+        if key is None:
+            skipped_missing_key += 1
+            continue
+        buckets.setdefault(key, []).append(entry)
+
+    def _keep_sort_key(item: MediaItem) -> tuple[object, ...]:
+        path = item.path or remote_join(norm, item.name or item.id)
+        if keep == "oldest":
+            return (item.date if item.date is not None else 2**63, path, item.id)
+        if keep == "newest":
+            return (-(item.date if item.date is not None else -1), path, item.id)
+        if keep == "shortest":
+            return (len(path), path, item.id)
+        return (path, item.id)
+
+    def _item_summary(item: MediaItem) -> dict[str, Any]:
+        return {
+            "id": item.id,
+            "name": item.name,
+            "path": item.path or remote_join(norm, item.name or item.id),
+            "mediatype": item.mediatype or "file",
+            "size": item.size,
+            "etag": item.etag,
+            "date": item.date,
+        }
+
+    groups: list[dict[str, Any]] = []
+    duplicate_files = 0
+    wasted_bytes = 0
+    for key, members in buckets.items():
+        if len(members) < 2:
+            continue
+        ordered = sorted(members, key=_keep_sort_key)
+        keeper = ordered[0]
+        dups = ordered[1:]
+        group_waste = sum(d.size or 0 for d in dups)
+        duplicate_files += len(dups)
+        wasted_bytes += group_waste
+        groups.append(
+            {
+                "key": key,
+                "count": len(ordered),
+                "wasted_bytes": group_waste,
+                "keep": _item_summary(keeper),
+                "duplicates": [_item_summary(d) for d in dups],
+            }
+        )
+
+    groups.sort(key=lambda g: (-int(g["wasted_bytes"]), -int(g["count"]), str(g["key"])))
+    return {
+        "path": norm,
+        "by": by,
+        "keep": keep,
+        "scanned_files": scanned,
+        "skipped_missing_key": skipped_missing_key,
+        "duplicate_groups": len(groups),
+        "duplicate_files": duplicate_files,
+        "wasted_bytes": wasted_bytes,
+        "groups": groups,
+    }
 
 
 def _validate_jobs(jobs: int) -> int:
@@ -254,6 +362,55 @@ class O2CloudService:
     def list_labels(self, *, shared_items: bool = True) -> list[Label]:
         """List remote albums / labels via ``POST /sapi/label?action=get``."""
         return self.labels.list(shared_items=shared_items)
+
+    def set_bandwidth_limit(self, bytes_per_sec: int | None) -> None:
+        """Apply or clear shared byte-throughput throttling on the SAPI client."""
+        self._client.set_bandwidth_limit(bytes_per_sec)
+
+    def dedupe(
+        self,
+        remote: str = "/",
+        *,
+        by: str = "etag",
+        keep: str = "oldest",
+        trash_duplicates: bool = False,
+        dry_run: bool = False,
+        min_size: int | None = None,
+        max_size: int | None = None,
+    ) -> dict[str, Any]:
+        """Find duplicate files under *remote* and optionally move redundant copies to trash."""
+        norm = normalize_remote(remote)
+        entries = self.tree(norm, detail=True)
+        report = compute_dedupe_report(
+            entries,
+            remote=norm,
+            by=by,
+            keep=keep,
+            min_size=min_size,
+            max_size=max_size,
+        )
+        trashed = 0
+        failed: list[dict[str, str]] = []
+        if trash_duplicates:
+            if dry_run:
+                report["dry_run"] = True
+                report["would_trash"] = report["duplicate_files"]
+            else:
+                for group in report["groups"]:
+                    for dup in group["duplicates"]:
+                        try:
+                            self.media.delete(
+                                str(dup["id"]),
+                                permanent=False,
+                                mediatype=str(dup.get("mediatype") or "file"),
+                            )
+                            trashed += 1
+                        except O2CloudError as exc:
+                            failed.append({"id": str(dup["id"]), "error": exc.message})
+                report["trashed"] = trashed
+                if failed:
+                    report["failed"] = failed
+        return report
 
     def du(self, remote: str = "/", *, max_depth: int | None = None) -> DiskUsage:
         """Compute recursive storage usage for *remote* (total, by type, per subfolder)."""
@@ -1706,4 +1863,4 @@ class O2CloudService:
         self._client.close()
 
 
-__all__ = ["O2CloudService", "ConflictPolicy"]
+__all__ = ["O2CloudService", "ConflictPolicy", "compute_dedupe_report"]

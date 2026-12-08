@@ -29,16 +29,19 @@ over enriched listings (O2 SAPI has no server search endpoint); and authenticati
 refresh — a human re-runs `o2cloud login` (SMS) when the session expires.
 
 See [`docs/roadmap.md`](docs/roadmap.md) for the live capability matrix and prioritized development
-backlog (`P0`–`P3`).
+roadmap (`P0`–`P12`).
 
 ## Features
 
-- Full file management: `ls`, `tree`, `stat`, `upload`, `download`, `mkdir`, `mv`, `cp`, `rm`.
-- Named listings: `ls`/`tree` resolve file names and sizes (with a `--no-detail` fast path).
-- Directory `sync` (`--up` / `--down` / `--two-way`, `--dry-run`, `--delete`).
-- `share`, `trash`, `account`, and `quota` commands.
-- Stable machine interface: `--json` envelopes and a frozen exit-code contract for scripts and agents.
-- Secrets stored only in the OS keyring or `O2CLOUD_*` environment variables — never in files.
+- Full file management: `ls`, `tree`, `stat`, `du`, `dedupe`, `verify`, `cat`, `url`, `upload`, `download`, `mkdir`, `mv`, `cp`, `rm`.
+- Named listings: `ls`/`tree` resolve file names and sizes (with a `--no-detail` fast path) and support `--sort`, `--type`, and `--min-size`/`--max-size`.
+- Directory `sync` (`--up` / `--down` / `--two-way`, `--dry-run`, `--delete`, `--exclude`/`.o2cloudignore`, `--bwlimit`, `--jobs`, `--watch`).
+- Local SQLite WAL metadata index (`o2cloud index`) powering instant offline `--cache` queries on `search`, `du`, `dedupe`, `tui`, and MCP.
+- Interactive `ncdu`-style Rich TUI (`o2cloud tui`) with proportional disk-usage bars, filtering, inspector, download, signed URL, and confirmed soft-delete.
+- Zero-dependency local RFC 4918 WebDAV bridge (`o2cloud serve webdav`) for Finder, Nautilus, NAS backup tools, and `rclone` (`crypt` / `chunker`).
+- Native zero-dependency `stdio` MCP server (`o2cloud mcp`, read-only by default) plus `--json` envelopes and frozen exit codes for AI agents and scripts.
+- `share`, `trash`, `labels`, `account`, `quota`, and `doctor` commands.
+- Secrets stored only in the OS keyring or `O2CLOUD_*` environment variables — never in files (and never in `index.db`).
 - Per-profile isolation to prevent wrong-account credential reuse.
 
 ## Install
@@ -126,18 +129,22 @@ command never prompts. Global options are accepted before **or** after the comma
 | `login` / `logout` / `whoami` / `doctor` | authenticate (`--import-cookie -` via stdin, `--verify`), clear session, show identity, run health diagnostics (`--offline`) |
 | `account` / `quota` | storage usage (`--counts` for per-type item counts) and plan details |
 | `ls [remote]` / `tree [remote]` | list a folder (`--sort`, `--reverse`, `--type`, `--min-size`/`--max-size`) / recursive listing (`--max-depth/-L`, `--type`, `--no-detail`) |
-| `stat <remote>` / `du [remote]` / `cat <remote>` / `url <remote>` | file/folder metadata / recursive usage breakdown / stream raw bytes to stdout / print signed download URL |
-| `verify <local> <remote>` | read-only local ↔ remote backup verification (`--exclude/-x`; exit `4` on diff) |
-| `upload <local...> [--to <remote>]` | upload files/dirs; `--to` required when >1 source; `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--force/--skip/--rename` |
-| `download <remote...> [--to <local>]` | download files/dirs; `--to` required when >1 source; `--recursive/-r`, `--resume`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--force/--skip/--rename` |
+| `stat <remote>` / `du [remote]` / `cat <remote>` / `url <remote>` | file/folder metadata / recursive usage breakdown (`--cache`) / stream raw bytes to stdout / print signed download URL |
+| `verify <local> <remote>` / `dedupe [remote]` | read-only local ↔ remote backup verification (`--exclude/-x`; exit `4` on diff) / duplicate audit (`--by`, `--keep`, `--cache`, safe `--trash-duplicates --yes`) |
+| `upload <local...> [--to <remote>]` | upload files/dirs; `--to` required when >1 source; `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--bwlimit`, `--force/--skip/--rename` |
+| `download <remote...> [--to <local>]` | download files/dirs; `--to` required when >1 source; `--recursive/-r`, `--resume`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--bwlimit`, `--force/--skip/--rename` |
 | `mkdir <remote>` | create a folder (`--parents/-p` for nested paths) |
 | `mv <src> <dst>` / `cp <src> <dst>` | move/rename / copy (`--recursive/-r` for folders); `--force/--skip/--rename` |
 | `rm <remote>` | delete (to trash by default; `--permanent`) |
-| `search <query>` | client-side search (`--in <folder>`, `--type`, `--glob/-g`, `--min-size`/`--max-size`) |
+| `search <query>` | client-side search (`--in <folder>`, `--type`, `--glob/-g`, `--min-size`/`--max-size`, `--cache`) |
 | `labels` | list remote albums / labels (`--shared/--no-shared`) |
 | `share create/list/revoke` | share-link management (`--description/-d`, `--type media\|folder`) |
 | `trash ls/restore/empty` | trash management (`trash ls --type`) |
-| `sync <local> <remote>` | directory sync (`--up/--down/--two-way`, `--dry-run`, `--delete`, `--exclude/-x`, `.o2cloudignore`, `--min-size`/`--max-size`, `--jobs/-j`, `--status`, `--reset-baseline`) |
+| `sync <local> <remote>` | directory sync (`--up/--down/--two-way`, `--dry-run`, `--delete`, `--exclude/-x`, `.o2cloudignore`, `--min-size`/`--max-size`, `--jobs/-j`, `--bwlimit`, `--watch --interval`, `--status`, `--reset-baseline`) |
+| `index refresh/status/clear/search/du/dedupe` | per-profile SQLite WAL metadata cache for fast offline queries (`--cache`) |
+| `tui [remote]` | interactive `ncdu`-style Rich storage & file explorer (`--cache`, `--read-only`, `--sort`, `--download-dir`, `--snapshot`) |
+| `serve webdav` | local RFC 4918 WebDAV bridge (`--host 127.0.0.1`, `--port 8080`, `--read-only`, `--auth-user`/`--auth-password`, `--cache-ttl`, `--bwlimit`) for Finder / NAS / `rclone` |
+| `mcp` | native JSON-RPC 2.0 `stdio` MCP server for AI agents (read-only by default; `--allow-write`, `--allow-delete`, `--list-tools`) |
 | `config get/set/unset/profiles` | manage local non-secret config and profiles |
 
 ## Using it from an agent or script
@@ -196,7 +203,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full development workflow, and
 
 ## Documentation
 
-- [`docs/roadmap.md`](docs/roadmap.md) — implemented capability matrix and prioritized pending work (`P0`–`P3`).
+- [`docs/roadmap.md`](docs/roadmap.md) — implemented capability matrix and prioritized roadmap (`P0`–`P12`).
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — architecture and design.
 - [`docs/api-reference.md`](docs/api-reference.md) — the observed SAPI contract (confirmed vs best-effort).
 - [`docs/apk-analysis.md`](docs/apk-analysis.md) — Android app analysis and headless-feasibility verdict.
