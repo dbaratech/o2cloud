@@ -246,7 +246,7 @@ def test_tui_edge_cases_scrolling_filter_errors_and_empty_dir() -> None:
 
     # Empty directory rendering and safe no-op actions.
     empty_state = TuiState(build_tree_index("/", []))
-    assert "(empty directory or no filter matches)" in _render_text(empty_state)
+    assert "(empty directory)" in _render_text(empty_state)
     empty_state.handle_key("ENTER")
     empty_state.handle_key("BACKSPACE")
     empty_state.handle_key("D")

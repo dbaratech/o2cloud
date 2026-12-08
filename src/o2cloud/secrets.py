@@ -23,15 +23,43 @@ without touching the user's keychain.
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
+
 import keyring
 from keyring.errors import PasswordDeleteError
 
+from .errors import UsageError
+
 _SERVICE_PREFIX = "o2cloud"
+_PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def service_name(profile: str) -> str:
-    """Keyring service string for *profile* (``o2cloud:<profile>``)."""
-    return f"{_SERVICE_PREFIX}:{profile}"
+def normalize_profile(profile: str) -> str:
+    """Validate and normalize a profile name (prevents traversal or cross-dir keys)."""
+    cleaned = profile.strip()
+    if not cleaned or cleaned in (".", "..") or not _PROFILE_RE.match(cleaned):
+        raise UsageError(
+            f"invalid profile name {profile!r} (use letters, digits, '.', '_' or '-')",
+            detail={"profile": profile},
+        )
+    return cleaned
+
+
+def service_name(
+    profile: str,
+    *,
+    origin: str | None = None,
+    account_id: str | None = None,
+) -> str:
+    """Keyring service string for *profile*, optionally scoped by *origin* and *account_id*."""
+    norm = normalize_profile(profile)
+    if origin or account_id:
+        scope = f"{(origin or '').rstrip('/').lower()}\x00{(account_id or '').strip()}"
+        tag = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:12]
+        return f"{_SERVICE_PREFIX}:{norm}:{tag}"
+    return f"{_SERVICE_PREFIX}:{norm}"
 
 
 class SecretStore:
@@ -49,20 +77,37 @@ class SecretStore:
         "cookie": "O2CLOUD_COOKIE",
     }
 
-    def __init__(self, profile: str) -> None:
-        self.profile = profile
-        self.service = service_name(profile)
+    def __init__(
+        self,
+        profile: str,
+        *,
+        origin: str | None = None,
+        account_id: str | None = None,
+    ) -> None:
+        self.profile = normalize_profile(profile)
+        self.origin = origin.rstrip("/").lower() if origin else None
+        self.account_id = account_id.strip() if account_id else None
+        self.service = service_name(self.profile, origin=self.origin, account_id=self.account_id)
+
+    @property
+    def is_env_injected(self) -> bool:
+        """True when active credentials come from process environment variables."""
+        return bool(os.environ.get("O2CLOUD_TOKEN") or os.environ.get("O2CLOUD_COOKIE"))
 
     # --- generic access ---------------------------------------------------
     def get(self, key: str) -> str | None:
         env_name = self._ENV_MAP.get(key)
         if env_name is not None:
-            import os
-
             env_val = os.environ.get(env_name)
             if env_val:
                 return env_val
-        return keyring.get_password(self.service, key)
+        val = keyring.get_password(self.service, key)
+        if val is not None:
+            return val
+        # Non-destructive read fallback from legacy profile-only service when origin-scoped.
+        if self.origin or self.account_id:
+            return keyring.get_password(service_name(self.profile), key)
+        return None
 
     def set(self, key: str, value: str) -> None:
         keyring.set_password(self.service, key, value)
@@ -104,4 +149,4 @@ class SecretStore:
             self.delete(key)
 
 
-__all__ = ["SecretStore", "service_name"]
+__all__ = ["SecretStore", "normalize_profile", "service_name"]

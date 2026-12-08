@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import tomllib
+from pathlib import Path
 
 import typer
 
@@ -21,6 +22,28 @@ from ..service import O2CloudService
 from ..session import load_session
 from ..state import emit_items
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
+
+
+def _chromium_binary_exists() -> bool:
+    """Return True if Playwright's managed Chromium binary exists on disk (no launch)."""
+    cache_candidates: list[Path] = []
+    if env_dir := os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        cache_candidates.append(Path(env_dir))
+    home = Path.home()
+    cache_candidates.extend(
+        [
+            home / "Library" / "Caches" / "ms-playwright",
+            home / ".cache" / "ms-playwright",
+            home / "AppData" / "Local" / "ms-playwright",
+        ]
+    )
+    for base in cache_candidates:
+        if not base.is_dir():
+            continue
+        for entry in base.iterdir():
+            if entry.is_dir() and entry.name.startswith("chromium"):
+                return True
+    return False
 
 
 def _cookie_names(raw_cookie: str | None) -> set[str]:
@@ -60,40 +83,52 @@ def run_doctor(
 
     # 1. Config file check.
     cfg_path = config_file()
-    if cfg_path.exists():
-        try:
-            with cfg_path.open("rb") as fh:
-                tomllib.load(fh)
-        except (tomllib.TOMLDecodeError, OSError) as exc:
-            items.append(
-                BatchItem.failed(
-                    "config",
-                    UsageError(f"invalid config file {cfg_path}: {exc}"),
-                    config_file=str(cfg_path),
-                )
+    try:
+        cfg_exists = cfg_path.exists()
+    except OSError as exc:
+        cfg_exists = False
+        items.append(
+            BatchItem.failed(
+                "config",
+                UsageError(f"cannot access config path {cfg_path}: {exc}"),
+                config_file=str(cfg_path),
             )
+        )
+    else:
+        if cfg_exists:
+            try:
+                with cfg_path.open("rb") as fh:
+                    tomllib.load(fh)
+            except (tomllib.TOMLDecodeError, OSError) as exc:
+                items.append(
+                    BatchItem.failed(
+                        "config",
+                        UsageError(f"invalid config file {cfg_path}: {exc}"),
+                        config_file=str(cfg_path),
+                    )
+                )
+            else:
+                items.append(
+                    BatchItem.ok(
+                        "config",
+                        message=f"profile={profile} ({cfg_path})",
+                        profile=profile,
+                        config_file=str(cfg_path),
+                        base_url=config.base_url,
+                        request_rate_per_sec=config.request_rate_per_sec,
+                    )
+                )
         else:
             items.append(
                 BatchItem.ok(
                     "config",
-                    message=f"profile={profile} ({cfg_path})",
+                    message=f"profile={profile} (defaults; no config.toml yet)",
                     profile=profile,
                     config_file=str(cfg_path),
                     base_url=config.base_url,
                     request_rate_per_sec=config.request_rate_per_sec,
                 )
             )
-    else:
-        items.append(
-            BatchItem.ok(
-                "config",
-                message=f"profile={profile} (defaults; no config.toml yet)",
-                profile=profile,
-                config_file=str(cfg_path),
-                base_url=config.base_url,
-                request_rate_per_sec=config.request_rate_per_sec,
-            )
-        )
 
     # 2. Credentials check (presence + required cookie keys; never reveals values).
     token: str | None = None
@@ -200,14 +235,50 @@ def run_doctor(
             )
         )
 
-    # 4. Optional browser extra check.
+    # 4. Optional browser extra + Chromium executable + display check (P1-06).
     if browser.is_available():
-        items.append(
-            BatchItem.ok(
-                "browser",
-                message="playwright installed (browser-assisted login available)",
-            )
+        chromium_ok = _chromium_binary_exists()
+        import sys as _sys
+
+        headless_linux = _sys.platform.startswith("linux") and not (
+            os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
         )
+        if not chromium_ok:
+            items.append(
+                BatchItem.skipped(
+                    "browser",
+                    message=(
+                        "playwright installed, but Chromium binary is missing — "
+                        "run 'playwright install chromium' or use 'o2cloud login --import-cookie -'"
+                    ),
+                    playwright_installed=True,
+                    chromium_installed=False,
+                    next_action="playwright install chromium",
+                )
+            )
+        elif headless_linux:
+            items.append(
+                BatchItem.skipped(
+                    "browser",
+                    message=(
+                        "playwright + Chromium found, but no DISPLAY/WAYLAND_DISPLAY detected — "
+                        "use 'o2cloud login --import-cookie - --verify' on headless Linux"
+                    ),
+                    playwright_installed=True,
+                    chromium_installed=True,
+                    display_available=False,
+                    next_action="o2cloud login --import-cookie - --verify",
+                )
+            )
+        else:
+            items.append(
+                BatchItem.ok(
+                    "browser",
+                    message="playwright + Chromium ready (browser-assisted login available)",
+                    playwright_installed=True,
+                    chromium_installed=True,
+                )
+            )
     else:
         items.append(
             BatchItem.skipped(
@@ -216,6 +287,9 @@ def run_doctor(
                     "playwright not installed (optional; install o2cloud[browser] "
                     "or use --import-cookie)"
                 ),
+                playwright_installed=False,
+                chromium_installed=False,
+                next_action="o2cloud login --import-cookie - --verify",
             )
         )
 
@@ -266,7 +340,7 @@ def doctor(
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     try:
         cfg = state.config
-    except (tomllib.TOMLDecodeError, OSError):
+    except (O2CloudError, tomllib.TOMLDecodeError, OSError):
         cfg = AppConfig()
     items = run_doctor(state.profile, cfg, SecretStore(state.profile), online=online)
     emit_items(state, "doctor", items)

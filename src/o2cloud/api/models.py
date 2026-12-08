@@ -178,6 +178,30 @@ class MediaItem(_IdCoercingModel):
     path: str | None = None
     etag: str | None = None  # remote validator for resumable download
 
+    def to_public_dict(self) -> dict[str, Any]:
+        """Allow-listed metadata DTO stripping signed capability ``url`` (P0-05)."""
+        data: dict[str, Any] = {
+            "id": self.id,
+            "mediatype": self.mediatype,
+        }
+        if self.name is not None:
+            data["name"] = self.name
+        if self.path is not None:
+            data["path"] = self.path
+        if self.size is not None:
+            data["size"] = self.size
+        if self.etag is not None:
+            data["etag"] = self.etag
+        if self.date is not None:
+            data["date"] = self.date
+        if self.folder_id is not None:
+            data["folder_id"] = self.folder_id
+        if self.contenttype is not None:
+            data["contenttype"] = self.contenttype
+        if self.status is not None:
+            data["status"] = self.status
+        return data
+
 
 class MediaListing(BaseModel):
     """``data`` of a media listing: ``{media[], more(bool)}`` (``more`` = paginate)."""
@@ -207,7 +231,9 @@ RemoteItem = Annotated[FileItem | FolderItem, Field(discriminator="kind")]
 class UploadResult(BaseModel):
     """Response of the upload action: ``{success, id, etag, status, type}``.
 
-    ``id`` = new item id; ``etag`` = integrity/resume validator.
+    ``id`` = new item id; ``etag`` = integrity/resume validator;
+    ``validation_state`` records the outcome of ``get-validation-status``
+    (``validated`` | ``validation_pending`` | ``rejected`` | ``unknown``).
     """
 
     model_config = _Provisional
@@ -217,6 +243,10 @@ class UploadResult(BaseModel):
     etag: str | None = None
     status: str | None = None
     type: str | None = None
+    validation_state: Literal["validated", "validation_pending", "rejected", "unknown"] = (
+        "validated"
+    )
+    validation_detail: str | None = None
 
 
 class ValidationEntry(BaseModel):
@@ -235,11 +265,18 @@ class ShareLink(_IdCoercingModel):
     kind: Literal["media", "folder"] = "media"
     name: str | None = None
     item_id: str | None = None
+    item_ids: list[str] = Field(default_factory=list)
     folder_id: str | None = Field(
         default=None, validation_alias=AliasChoices("folderid", "folder_id")
     )
     url: str | None = None
     expires_at: datetime | None = None
+    expiry_confirmed: bool = False
+    expiry_status: Literal["not_requested", "confirmed", "unconfirmed", "update_failed"] = (
+        "not_requested"
+    )
+    expiry_error: str | None = None
+    scope: Literal["single_file", "multi_item_set", "folder"] | None = None
 
 
 class TrashItem(_IdCoercingModel):
@@ -321,6 +358,12 @@ class SyncPlan(BaseModel):
     model_config = _Provisional
 
     actions: list[SyncAction] = Field(default_factory=list)
+    generation: int | None = None
+    plan_id: str | None = None
+    inventory_complete: bool = True
+    incomplete_reasons: list[str] = Field(default_factory=list)
+    blocked_deletes: int = 0
+    local_trash_dir: str | None = None
 
     @property
     def conflicts(self) -> list[SyncAction]:
@@ -331,11 +374,23 @@ class SyncPlan(BaseModel):
         return [a for a in self.actions if a.op == "failed"]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "actions": [a.to_dict() for a in self.actions],
             "conflicts": len(self.conflicts),
             "failures": len(self.failures),
+            "inventory_complete": self.inventory_complete,
         }
+        if self.incomplete_reasons:
+            payload["incomplete_reasons"] = list(self.incomplete_reasons)
+        if self.blocked_deletes:
+            payload["blocked_deletes"] = self.blocked_deletes
+        if self.generation is not None:
+            payload["generation"] = self.generation
+        if self.plan_id is not None:
+            payload["plan_id"] = self.plan_id
+        if self.local_trash_dir is not None:
+            payload["local_trash_dir"] = self.local_trash_dir
+        return payload
 
 
 __all__ = [

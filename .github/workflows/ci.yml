@@ -13,12 +13,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  gate:
-    name: Lint, type-check, test
-    runs-on: ubuntu-latest
+  lint-type-lock:
+    name: Lint, type-check & lockfile (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install (dev extras)
+        run: uv sync --extra dev --python 3.11
+      - name: Verify uv.lock consistency
+        run: uv lock --check
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy src
+
+  test-matrix:
+    name: Test (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.11"
+          - os: ubuntu-24.04
+            python-version: "3.12"
+          - os: ubuntu-24.04
+            python-version: "3.13"
+          - os: macos-14
+            python-version: "3.11"
+          - os: macos-14
+            python-version: "3.13"
+          - os: windows-2022
+            python-version: "3.11"
+          - os: windows-2022
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -26,7 +57,57 @@ jobs:
           enable-cache: true
       - name: Install (dev extras)
         run: uv sync --extra dev --python ${{ matrix.python-version }}
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run mypy src
-      - run: uv run pytest -q
+      - name: Run unit, integration, PTY & subprocess tests
+        env:
+          PYTHONUTF8: "1"
+        run: uv run pytest -q
+
+  package-smoke:
+    name: Clean wheel & sdist smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: lint-type-lock
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Build wheel and sdist
+        run: uv build --out-dir dist-smoke
+      - name: Install wheel in isolated environment and run CLI/MCP smoke
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          uv venv --python 3.11 smoke-venv
+          WHEEL=$(ls dist-smoke/o2cloud-*.whl | head -n 1)
+          uv pip install --python smoke-venv "$WHEEL"
+          if [ -x smoke-venv/bin/o2cloud ]; then
+            BIN="smoke-venv/bin/o2cloud"
+            PY="smoke-venv/bin/python"
+          else
+            BIN="smoke-venv/Scripts/o2cloud.exe"
+            PY="smoke-venv/Scripts/python.exe"
+          fi
+          "$BIN" --version
+          "$BIN" --help > /dev/null
+          "$PY" -c '
+          import json, subprocess, sys
+          bin_path = sys.argv[1]
+          doc = subprocess.run([bin_path, "doctor", "--offline", "--json"], capture_output=True, text=True, encoding="utf-8", check=False)
+          assert doc.returncode in (0, 1), doc.stderr
+          payload = json.loads(doc.stdout)
+          assert payload["command"] == "doctor"
+          mcp = subprocess.run([bin_path, "mcp", "--list-tools", "--json"], capture_output=True, text=True, encoding="utf-8", check=True)
+          tools = json.loads(mcp.stdout)["data"]["tools"]
+          assert any(t["name"] == "o2cloud_account" for t in tools)
+          bad = subprocess.run([bin_path, "ls", "--not-a-flag", "--json"], capture_output=True, text=True, encoding="utf-8", check=False)
+          assert bad.returncode == 1, f"expected exit 1, got {bad.returncode}"
+          err = json.loads(bad.stdout)
+          assert err["ok"] is False and err["error"]["code"] == "usage"
+          print("Installed wheel smoke OK:", payload["command"], len(tools), "MCP tools")
+          ' "$BIN"

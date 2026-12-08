@@ -21,15 +21,18 @@ carrying the raw SAPI code in ``detail``).
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import IO, Any
+from urllib.parse import urlsplit
 
 import httpx
 from tenacity import (
@@ -150,6 +153,61 @@ def _parse_content_length(headers: httpx.Headers) -> int | None:
     if raw and raw.isdigit():
         return int(raw)
     return None
+
+
+_CONTENT_RANGE_FULL_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+def _parse_content_range(headers: httpx.Headers) -> tuple[int, int, int | None] | None:
+    """Parse ``Content-Range: bytes start-end/total`` into ``(start, end, total)``."""
+    raw = headers.get("content-range")
+    if not raw:
+        return None
+    match = _CONTENT_RANGE_FULL_RE.match(raw.strip())
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    total = int(match.group(3)) if match.group(3) != "*" else None
+    if end < start or (total is not None and end >= total):
+        return None
+    return start, end, total
+
+
+def _norm_etag(value: str | None) -> str | None:
+    if not value:
+        return None
+    v = value.strip()
+    if v.startswith("W/"):
+        v = v[2:].strip()
+    return v.strip('"')
+
+
+def _etags_match(a: str | None, b: str | None) -> bool:
+    na, nb = _norm_etag(a), _norm_etag(b)
+    if na is None or nb is None:
+        return True
+    return na == nb
+
+
+def _part_meta_path(dest: Path) -> Path:
+    return dest.with_name(f".{dest.name}.o2cloud.part.meta.json")
+
+
+def _read_part_meta(meta_path: Path) -> dict[str, Any] | None:
+    if not meta_path.exists():
+        return None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_part_meta(meta_path: Path, payload: dict[str, Any]) -> None:
+    tmp = meta_path.with_suffix(meta_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(meta_path)
 
 
 def _parse_content_range_total(headers: httpx.Headers) -> int | None:
@@ -289,6 +347,10 @@ class SapiClient:
                 bytes_per_sec, clock=self._clock, sleep=self._sleep_fn
             )
 
+    def set_shared_bandwidth_limiter(self, limiter: BandwidthLimiter | None) -> None:
+        """Attach an existing process-wide :class:`BandwidthLimiter` instance."""
+        self._bw_limiter = limiter
+
     # --- headers / auth ---------------------------------------------------
     def _device_id_header(self) -> str:
         raw = self.config.device_id.strip() or "o2cloudcli"
@@ -335,12 +397,22 @@ class SapiClient:
         pairs.setdefault("validationKey", self.validation_key())
         return pairs
 
-    def _apply_session_cookies(self, client: httpx.Client) -> None:
-        """Set the stored session cookies on *client*'s jar (thread-safe)."""
+    def _host_for_client(self, client: httpx.Client) -> str | None:
+        base = (
+            self.config.upload_base_url if client is self._upload_client else self.config.base_url
+        )
+        return urlsplit(base).hostname
+
+    def _apply_session_cookies(self, client: httpx.Client, *, host: str | None = None) -> None:
+        """Set stored session cookies scoped to the explicit SAPI host (P0-05)."""
         cookies = self._session_cookies()
+        domain = host or self._host_for_client(client)
         with self._cookie_lock:
             for name, value in cookies.items():
-                client.cookies.set(name, value)
+                if domain:
+                    client.cookies.set(name, value, domain=domain)
+                else:
+                    client.cookies.set(name, value)
 
     # --- envelope handling ------------------------------------------------
     @staticmethod
@@ -384,12 +456,19 @@ class SapiClient:
 
         if isinstance(payload, dict) and "error" in payload and payload["error"]:
             err = payload["error"]
-            raise _map_sapi_error(
-                str(err.get("code", "")),
-                str(err.get("message", "")),
-                parameters=err.get("parameters"),
-                cause=err.get("cause"),
-            )
+            if isinstance(err, dict):
+                raise _map_sapi_error(
+                    str(err.get("code", "")),
+                    str(err.get("message", "")),
+                    parameters=err.get("parameters"),
+                    cause=err.get("cause"),
+                )
+            if status >= 500:
+                raise NetworkError(
+                    f"SAPI server error (HTTP {status}): {err}",
+                    detail={"http_status": status},
+                )
+            raise ServerError(f"SAPI error: {err}", detail={"http_status": status})
 
         if status >= 500:
             raise NetworkError(f"SAPI server error (HTTP {status})", detail={"http_status": status})
@@ -660,6 +739,80 @@ class SapiClient:
             ) from exc
         return written
 
+    @contextlib.contextmanager
+    def open_download_stream(
+        self,
+        url: str,
+        *,
+        range_header: str | None = None,
+        chunk_size: int = 65536,
+    ) -> Iterator[tuple[int, dict[str, str], Iterator[bytes]]]:
+        """Open a true streaming upstream GET (forwarding optional ``Range``) without buffering."""
+        resolved = self._resolve_download_url(url)
+        self._apply_session_cookies(self._client)
+        self._limiter.acquire()
+        req_headers = {"Range": range_header} if range_header else None
+        _log.debug("SAPI open_download_stream %s range=%s", self._safe_url(resolved), range_header)
+        try:
+            with self._client.stream(
+                "GET", resolved, headers=req_headers, follow_redirects=True
+            ) as response:
+                if response.status_code == 416:
+                    hdrs = {k.lower(): v for k, v in response.headers.items()}
+                    yield 416, hdrs, iter(())
+                    return
+                self._check_download_status(response.status_code, resolved)
+                hdrs = {k.lower(): v for k, v in response.headers.items()}
+
+                def _chunks() -> Iterator[bytes]:
+                    for chunk in response.iter_bytes(chunk_size=chunk_size):
+                        if chunk:
+                            if self._bw_limiter is not None:
+                                self._bw_limiter.consume(len(chunk))
+                            yield chunk
+
+                yield response.status_code, hdrs, _chunks()
+        except httpx.HTTPError as exc:
+            raise NetworkError(
+                f"transport error streaming {self._safe_url(resolved)}: {exc}",
+                detail={"url": self._safe_url(resolved)},
+            ) from exc
+
+    def stream_sha256_url(
+        self,
+        url: str,
+        *,
+        chunk_size: int = 65536,
+        max_bytes: int | None = None,
+    ) -> tuple[str, int]:
+        """Stream a media item's ``url`` and return ``(sha256_hex, byte_count)``."""
+        resolved = self._resolve_download_url(url)
+        self._apply_session_cookies(self._client)
+        self._limiter.acquire()
+        _log.debug("SAPI stream sha256 %s", self._safe_url(resolved))
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with self._client.stream("GET", resolved, follow_redirects=True) as response:
+                self._check_download_status(response.status_code, resolved)
+                for chunk in response.iter_bytes(chunk_size=chunk_size):
+                    if chunk:
+                        if self._bw_limiter is not None:
+                            self._bw_limiter.consume(len(chunk))
+                        total += len(chunk)
+                        if max_bytes is not None and total > max_bytes:
+                            raise QuotaError(
+                                f"remote content exceeds verification limit ({max_bytes} bytes)",
+                                detail={"max_bytes": max_bytes},
+                            )
+                        digest.update(chunk)
+        except httpx.HTTPError as exc:
+            raise NetworkError(
+                f"transport error hashing {self._safe_url(resolved)}: {exc}",
+                detail={"url": self._safe_url(resolved)},
+            ) from exc
+        return digest.hexdigest(), total
+
     def stream_download_url(
         self,
         url: str,
@@ -668,16 +821,17 @@ class SapiClient:
         chunk_size: int = 65536,
         resume: bool = False,
         etag: str | None = None,
+        item_id: str | None = None,
+        expected_size: int | None = None,
+        origin: str | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> int:
         """Stream a media item's ``url`` to *dest* via a temp file + atomic replace.
 
-        Validates HTTP 2xx before writing and streams in chunks to avoid full-file
-        RAM buffering. When ``resume=True``, keeps a deterministic sidecar ``.part``
-        file, sends ``Range: bytes=<offset>-`` (plus ``If-Range: <etag>`` when given),
-        appends on HTTP 206 (or restarts cleanly on HTTP 200), and preserves the
-        ``.part`` file on mid-stream interruption so a retry continues where it stopped.
-        Returns total bytes present in the finalized file.
+        Validates HTTP 2xx, response completeness, and (when ``resume=True``)
+        persisted sidecar identity metadata (``origin``, ``item_id``, ``etag``,
+        ``expected_size``), HTTP ``Content-Range``, and version consistency before
+        atomically publishing *dest*. Preserves any existing *dest* on failure.
         """
         resolved = self._resolve_download_url(url)
         self._apply_session_cookies(self._client)
@@ -693,6 +847,9 @@ class SapiClient:
                 dest,
                 chunk_size=chunk_size,
                 etag=etag,
+                item_id=item_id,
+                expected_size=expected_size,
+                origin=origin or self.config.base_url,
                 on_progress=on_progress,
             )
 
@@ -703,7 +860,7 @@ class SapiClient:
                 self._check_download_status(response.status_code, resolved)
                 total = _parse_content_length(response.headers)
                 if on_progress is not None:
-                    on_progress(0, total)
+                    on_progress(0, total if total is not None else expected_size)
                 with tempfile.NamedTemporaryFile(
                     dir=dest.parent, prefix=".o2cloud-", suffix=".part", delete=False
                 ) as tmp:
@@ -715,7 +872,17 @@ class SapiClient:
                             tmp.write(chunk)
                             written += len(chunk)
                             if on_progress is not None:
-                                on_progress(written, total)
+                                on_progress(written, total if total is not None else expected_size)
+            if total is not None and written != total:
+                raise NetworkError(
+                    f"incomplete download: received {written} of {total} bytes",
+                    detail={"written": written, "expected": total},
+                )
+            if expected_size is not None and written != expected_size:
+                raise NetworkError(
+                    f"download size mismatch: received {written} bytes, expected {expected_size}",
+                    detail={"written": written, "expected": expected_size},
+                )
             if tmp_path is not None:
                 tmp_path.replace(dest)
             return written
@@ -740,47 +907,157 @@ class SapiClient:
         *,
         chunk_size: int,
         etag: str | None,
+        item_id: str | None,
+        expected_size: int | None,
+        origin: str | None,
         on_progress: ProgressCallback | None,
+        _restarts: int = 0,
     ) -> int:
         part_path = dest.with_name(f".{dest.name}.o2cloud.part")
+        meta_path = _part_meta_path(dest)
         existing = part_path.stat().st_size if part_path.exists() else 0
+        meta_verified = False
+
+        if existing > 0:
+            meta = _read_part_meta(meta_path)
+            if meta is not None:
+                id_ok = item_id is None or meta.get("item_id") == item_id
+                origin_ok = origin is None or meta.get("origin") == origin
+                etag_ok = _etags_match(meta.get("etag"), etag)
+                size_ok = (
+                    expected_size is None
+                    or meta.get("expected_size") is None
+                    or meta.get("expected_size") == expected_size
+                )
+                if id_ok and origin_ok and etag_ok and size_ok:
+                    meta_verified = True
+                else:
+                    # Identity or version changed -> discard stale partial safely.
+                    with contextlib.suppress(OSError):
+                        part_path.unlink()
+                    with contextlib.suppress(OSError):
+                        meta_path.unlink()
+                    existing = 0
+            elif item_id is not None:
+                # Orphan partial without identity sidecar cannot be trusted for an item_id.
+                with contextlib.suppress(OSError):
+                    part_path.unlink()
+                existing = 0
+
+        if expected_size is not None and existing > expected_size:
+            with contextlib.suppress(OSError):
+                part_path.unlink()
+            with contextlib.suppress(OSError):
+                meta_path.unlink()
+            existing = 0
+            meta_verified = False
+
+        def _persist_meta(bytes_so_far: int) -> None:
+            _write_part_meta(
+                meta_path,
+                {
+                    "origin": origin,
+                    "item_id": item_id,
+                    "etag": _norm_etag(etag),
+                    "dest": str(dest),
+                    "expected_size": expected_size,
+                    "bytes_written": bytes_so_far,
+                },
+            )
+
+        def _restart_fresh() -> int:
+            with contextlib.suppress(OSError):
+                part_path.unlink()
+            with contextlib.suppress(OSError):
+                meta_path.unlink()
+            if _restarts >= 1:
+                raise NetworkError(
+                    "resumable download failed verification after fresh restart",
+                    detail={"url": self._safe_url(resolved)},
+                )
+            return self._stream_resumable(
+                resolved,
+                dest,
+                chunk_size=chunk_size,
+                etag=etag,
+                item_id=item_id,
+                expected_size=expected_size,
+                origin=origin,
+                on_progress=on_progress,
+                _restarts=_restarts + 1,
+            )
+
         req_headers: dict[str, str] = {}
         if existing > 0:
             req_headers["Range"] = f"bytes={existing}-"
             if etag:
                 req_headers["If-Range"] = etag
 
+        written = existing
         try:
             with self._client.stream(
                 "GET", resolved, headers=req_headers or None, follow_redirects=True
             ) as response:
+                resp_etag = response.headers.get("etag")
                 if response.status_code == 416 and existing > 0:
                     range_total = _parse_content_range_total(response.headers)
-                    if range_total is not None and range_total == existing:
+                    can_finalize = (
+                        range_total is not None
+                        and range_total == existing
+                        and (expected_size is None or range_total == expected_size)
+                        and _etags_match(resp_etag, etag)
+                        and (item_id is None or meta_verified)
+                    )
+                    if can_finalize:
                         if on_progress is not None:
                             on_progress(existing, existing)
                         part_path.replace(dest)
+                        with contextlib.suppress(OSError):
+                            meta_path.unlink()
                         return existing
-                    with contextlib.suppress(OSError):
-                        part_path.unlink()
-                    return self._stream_resumable(
-                        resolved,
-                        dest,
-                        chunk_size=chunk_size,
-                        etag=etag,
-                        on_progress=on_progress,
-                    )
+                    return _restart_fresh()
 
                 self._check_download_status(response.status_code, resolved)
+                if not _etags_match(resp_etag, etag):
+                    if existing > 0 and _restarts < 1:
+                        return _restart_fresh()
+                    raise NetworkError(
+                        "remote object version (ETag) changed during download",
+                        detail={"expected_etag": etag, "observed_etag": resp_etag},
+                    )
+
                 is_partial = response.status_code == 206 and existing > 0
-                mode = "ab" if is_partial else "wb"
-                written = existing if is_partial else 0
-                content_len = _parse_content_length(response.headers)
-                total = _parse_content_range_total(response.headers) or (
-                    (written + content_len) if content_len is not None else None
-                )
+                expected_chunk_len: int | None = None
+                expected_total: int | None = expected_size
+                if is_partial:
+                    parsed_range = _parse_content_range(response.headers)
+                    if parsed_range is None or parsed_range[0] != existing:
+                        return _restart_fresh()
+                    r_start, r_end, r_total = parsed_range
+                    if (
+                        expected_size is not None
+                        and r_total is not None
+                        and r_total != expected_size
+                    ):
+                        return _restart_fresh()
+                    expected_chunk_len = r_end - r_start + 1
+                    expected_total = r_total if r_total is not None else expected_total
+                    mode = "ab"
+                    written = existing
+                else:
+                    if response.status_code == 206:
+                        return _restart_fresh()
+                    mode = "wb"
+                    written = 0
+                    content_len = _parse_content_length(response.headers)
+                    expected_chunk_len = content_len
+                    if content_len is not None:
+                        expected_total = content_len
+
                 if on_progress is not None:
-                    on_progress(written, total)
+                    on_progress(written, expected_total)
+                _persist_meta(written)
+                received_this_req = 0
                 with part_path.open(mode) as fh:
                     for chunk in response.iter_bytes(chunk_size=chunk_size):
                         if chunk:
@@ -788,12 +1065,32 @@ class SapiClient:
                                 self._bw_limiter.consume(len(chunk))
                             fh.write(chunk)
                             written += len(chunk)
+                            received_this_req += len(chunk)
                             if on_progress is not None:
-                                on_progress(written, total)
+                                on_progress(written, expected_total)
+
+                if expected_chunk_len is not None and received_this_req != expected_chunk_len:
+                    _persist_meta(written)
+                    raise NetworkError(
+                        f"incomplete download segment: received {received_this_req} of "
+                        f"{expected_chunk_len} bytes",
+                        detail={"received": received_this_req, "expected": expected_chunk_len},
+                    )
+                if expected_total is not None and written != expected_total:
+                    _persist_meta(written)
+                    raise NetworkError(
+                        f"incomplete download: have {written} of {expected_total} bytes",
+                        detail={"written": written, "expected": expected_total},
+                    )
+
             part_path.replace(dest)
+            with contextlib.suppress(OSError):
+                meta_path.unlink()
             return written
         except httpx.TransportError as exc:
-            # Keep part_path on transport failure so a subsequent --resume continues.
+            if part_path.exists():
+                with contextlib.suppress(OSError):
+                    _persist_meta(part_path.stat().st_size)
             raise NetworkError(
                 f"transport error downloading content: {exc}",
                 detail={"url": self._safe_url(resolved)},

@@ -25,7 +25,6 @@ from o2cloud.sync import (
     SyncDirection,
     SyncEngine,
     SyncLock,
-    _pid_is_alive,
     load_manifest,
     manifest_path,
 )
@@ -74,22 +73,22 @@ def test_folders_api_flat_list_and_missing_root_error() -> None:
             api.root()
 
 
-def test_sync_lock_corrupt_pid_and_manifest_corrupt_json(tmp_path: Path) -> None:
-    assert _pid_is_alive(0) is False
-    assert _pid_is_alive(-5) is False
-
+def test_sync_lock_recovers_orphan_and_manifest_corrupt_json_quarantines(tmp_path: Path) -> None:
     mpath = manifest_path(tmp_path / "l", "/", profile="default")
     mpath.parent.mkdir(parents=True, exist_ok=True)
     mpath.write_text("{not valid json", encoding="utf-8")
-    loaded = load_manifest(mpath)
-    assert loaded.entries == {} and loaded.tombstones == set()
+    # P0-01: Corrupt manifest MUST NOT silently fall back to empty baseline.
+    with pytest.raises(O2CloudError, match="corrupt or unreadable sync manifest") as exc_info:
+        load_manifest(mpath)
+    backup_path = exc_info.value.detail.get("backup")
+    assert backup_path is not None and Path(str(backup_path)).exists()
 
+    # Orphan unheld lockfile with non-numeric contents is recovered cleanly via kernel lock.
     lock = SyncLock(mpath)
     lock.lockfile.write_text("not-a-pid", encoding="utf-8")
-    # Non-numeric lockfile is treated defensively as non-stale -> raises O2CloudError.
-    with pytest.raises(O2CloudError), lock:
-        pass
-    lock.lockfile.unlink()
+    with lock:
+        assert lock.lockfile.exists()
+    assert not lock.lockfile.exists()
 
 
 @respx.mock

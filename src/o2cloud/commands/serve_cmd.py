@@ -8,15 +8,22 @@ import sys
 import typer
 
 from ..errors import O2CloudError, UsageError
+from ..i18n import resolve_lang
 from ..output import parse_size
 from ..state import emit_fail
-from ..webdav import WebDavApp, create_webdav_server
+from ..web_api import LocalWebApp, create_web_server
+from ..webdav import (
+    DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_CONCURRENT_TRANSFERS,
+    WebDavApp,
+    create_webdav_server,
+)
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
 from ._run import build_service
 
 serve_app = typer.Typer(
     no_args_is_help=True,
-    help="Serve O2 Cloud over local standard protocols (WebDAV).",
+    help="Serve O2 Cloud over local standard protocols (WebDAV) or the local Web Console.",
 )
 
 
@@ -52,7 +59,24 @@ def serve_webdav(
     bwlimit: str | None = typer.Option(
         None,
         "--bwlimit",
-        help="Optional transfer bandwidth limit per second (e.g. 10M).",
+        help="Optional process-wide transfer bandwidth limit per second (e.g. 10M).",
+    ),
+    max_body_size: str | None = typer.Option(
+        None,
+        "--max-body-size",
+        help="Maximum PUT upload body size (default: 256MiB, e.g. 512M, 2GiB).",
+    ),
+    max_concurrent: int = typer.Option(
+        DEFAULT_MAX_CONCURRENT_TRANSFERS,
+        "--max-concurrent",
+        min=1,
+        max=64,
+        help="Maximum concurrent streaming transfers (default: 8).",
+    ),
+    allow_remote: bool = typer.Option(
+        False,
+        "--allow-remote",
+        help="Explicitly allow non-loopback bind (requires --auth-user and --auth-password).",
     ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
@@ -89,6 +113,31 @@ def serve_webdav(
             ),
         )
 
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback and (not allow_remote or not auth_user or not resolved_password):
+        emit_fail(
+            state,
+            "serve webdav",
+            UsageError(
+                f"refusing to bind WebDAV to non-loopback host {host!r} without --allow-remote "
+                "AND --auth-user/--auth-password (use a TLS reverse proxy for LAN/remote access)",
+                detail={
+                    "host": host,
+                    "requires": ["--allow-remote", "--auth-user", "--auth-password"],
+                },
+            ),
+        )
+
+    max_body_bytes = DEFAULT_MAX_BODY_BYTES
+    if max_body_size is not None:
+        try:
+            max_body_bytes = parse_size(max_body_size)
+            if max_body_bytes <= 0:
+                raise UsageError("--max-body-size must be > 0")
+        except O2CloudError as exc:
+            emit_fail(state, "serve webdav", exc)
+            return
+
     dav_app = WebDavApp(
         lambda: build_service(state),
         read_only=read_only,
@@ -96,13 +145,11 @@ def serve_webdav(
         auth_password=resolved_password,
         cache_ttl_s=cache_ttl,
         bwlimit_bytes_per_sec=bw_bytes,
+        max_body_bytes=max_body_bytes,
+        max_concurrent_transfers=max_concurrent,
     )
     server = create_webdav_server(dav_app, host=host, port=port)
-    mode = "read-only" if read_only else "read-write"
-    if host not in ("127.0.0.1", "localhost", "::1") and not auth_user:
-        sys.stderr.write(
-            f"warning: binding WebDAV to {host} without --auth-user/--auth-password!\n"
-        )
+    mode = dav_app.capability_profile
     sys.stderr.write(
         f"o2cloud WebDAV listening on http://{host}:{port}/ "
         f"(profile={state.profile}, mode={mode}, cache_ttl={cache_ttl}s)\n"
@@ -110,6 +157,77 @@ def serve_webdav(
         "--webdav-vendor other\n"
     )
     sys.stderr.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+@serve_app.command("web")
+def serve_web(
+    ctx: typer.Context,
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        help="Loopback bind interface (127.0.0.1, localhost, or ::1 only).",
+    ),
+    port: int = typer.Option(8765, "--port", help="TCP port to listen on (1-65535)."),
+    read_only: bool = typer.Option(
+        False,
+        "--read-only",
+        help="Run the local Web Console & Product API in read-only mode.",
+    ),
+    lang: str | None = typer.Option(
+        None,
+        "--lang",
+        help="UI language: es or en (defaults to O2CLOUD_LANG / locale).",
+    ),
+    open_browser: bool = typer.Option(
+        False,
+        "--open",
+        help="Open the local Web Console in your default browser on startup.",
+    ),
+    json: bool = JSON_OPT,
+    verbose: bool = VERBOSE_OPT,
+    quiet: bool = QUIET_OPT,
+    profile: str = PROFILE_OPT,
+) -> None:
+    """Start the local loopback-only Web Console and Product HTTP API v1."""
+    state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    if port < 1 or port > 65535:
+        emit_fail(state, "serve web", UsageError(f"invalid port {port} (must be 1-65535)"))
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        emit_fail(
+            state,
+            "serve web",
+            UsageError(
+                f"o2cloud serve web is strictly loopback-only (got {host!r}); "
+                "use 127.0.0.1, localhost, or ::1"
+            ),
+        )
+    eff_lang = resolve_lang(lang)
+    web_app = LocalWebApp(
+        lambda: build_service(state),
+        profile=state.profile,
+        config=state.config,
+        read_only=read_only,
+        lang=eff_lang,
+    )
+    server = create_web_server(web_app, host=host, port=port)
+    url = f"http://{host}:{port}/"
+    sys.stderr.write(
+        f"o2cloud Web Console listening on {url} "
+        f"(profile={state.profile}, mode={'read-only' if read_only else 'read-write'}, "
+        f"lang={eff_lang})\n"
+        f"OpenAPI v1: {url}api/v1/openapi.json\n"
+    )
+    sys.stderr.flush()
+    if open_browser:
+        import webbrowser
+
+        webbrowser.open(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

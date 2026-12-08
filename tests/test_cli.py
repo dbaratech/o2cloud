@@ -116,7 +116,8 @@ def test_share_and_trash_subcommands_need_auth() -> None:
 def test_human_error_output_non_json() -> None:
     result = runner.invoke(app, ["ls"])
     assert result.exit_code == 2
-    assert "not authenticated" in result.stdout
+    assert result.stdout == ""
+    assert "not authenticated" in result.stderr
 
 
 # --- authed command paths (mocked SAPI) -------------------------------------
@@ -313,7 +314,9 @@ def test_trash_empty_requires_yes_and_runs_with_yes() -> None:
     trash_route = respx.post(f"{SAPI}/media/trash").mock(side_effect=_trash_handler)
     yes = runner.invoke(app, ["trash", "empty", "--yes", "--json"])
     assert yes.exit_code == 0
-    assert _json(yes.stdout)["data"] == {"emptied": True, "removed": 1}
+    data = _json(yes.stdout)["data"]
+    assert data["emptied"] is True and data["removed"] == 1
+    assert data["permanent"] is True and data["profile"] == "default"
     assert trash_route.calls.last.request.url.params["action"] == "empty"
 
 

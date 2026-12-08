@@ -8,10 +8,13 @@ envelope + exit code.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
 from typing import Any
 
-from ..errors import O2CloudError
+from keyring.errors import KeyringError
+
+from ..errors import O2CloudError, UsageError
 from ..output import BatchItem
 from ..secrets import SecretStore
 from ..service import O2CloudService
@@ -20,7 +23,12 @@ from ..state import AppState, emit_fail, emit_items, emit_ok
 
 def build_service(state: AppState) -> O2CloudService:
     """Construct a service for the active profile (no network at construction)."""
-    return O2CloudService(state.config, SecretStore(state.profile))
+    try:
+        return O2CloudService(state.config, SecretStore(state.profile))
+    except O2CloudError:
+        raise
+    except (KeyringError, sqlite3.Error, ValueError, OSError) as exc:
+        raise UsageError(f"failed to initialize o2cloud service: {exc}") from exc
 
 
 def run(
@@ -31,11 +39,18 @@ def run(
     human: str | Callable[[Any], str] | None = None,
 ) -> None:
     """Run ``fn(service)`` and emit a single success/error envelope."""
-    service = build_service(state)
+    try:
+        service = build_service(state)
+    except O2CloudError as exc:
+        emit_fail(state, command, exc)
+        return
     try:
         data = fn(service)
     except O2CloudError as exc:
         emit_fail(state, command, exc)  # raises typer.Exit
+        return
+    except (KeyringError, sqlite3.Error) as exc:
+        emit_fail(state, command, UsageError(f"local store error: {exc}"))
         return
     finally:
         service.close()
@@ -49,11 +64,18 @@ def run_batch(
     fn: Callable[[O2CloudService], list[BatchItem]],
 ) -> None:
     """Run ``fn(service)`` returning batch items and emit the batch envelope."""
-    service = build_service(state)
+    try:
+        service = build_service(state)
+    except O2CloudError as exc:
+        emit_fail(state, command, exc)
+        return
     try:
         items = fn(service)
     except O2CloudError as exc:
         emit_fail(state, command, exc)  # raises typer.Exit
+        return
+    except (KeyringError, sqlite3.Error) as exc:
+        emit_fail(state, command, UsageError(f"local store error: {exc}"))
         return
     finally:
         service.close()

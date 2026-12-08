@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import typer
 
 from ..errors import O2CloudError
@@ -101,6 +103,10 @@ def index_search(
     use_glob: bool = typer.Option(False, "--glob", "-g", help="Match query as glob pattern."),
     min_size: str | None = typer.Option(None, "--min-size", help="Minimum file size."),
     max_size: str | None = typer.Option(None, "--max-size", help="Maximum file size."),
+    limit: int | None = typer.Option(
+        None, "--limit", help="Return one paginated page of N items with opaque next_cursor."
+    ),
+    cursor: str | None = typer.Option(None, "--cursor", help="Opaque pagination cursor."),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -111,6 +117,19 @@ def index_search(
     min_b = _size_opt(state, "search", min_size)
     max_b = _size_opt(state, "search", max_size)
     try:
+        if limit is not None or cursor is not None:
+            page = MetadataIndex(state.profile).search_page(
+                query,
+                folder=in_folder,
+                mediatype=item_type,
+                use_glob=use_glob,
+                min_size=min_b,
+                max_size=max_b,
+                limit=limit if limit is not None else 100,
+                cursor=cursor,
+            )
+            emit_ok(state, "search", page.to_dict(item_serializer=lambda i: i.to_public_dict()))
+            return
         items = MetadataIndex(state.profile).search(
             query,
             folder=in_folder,
@@ -122,7 +141,7 @@ def index_search(
     except O2CloudError as exc:
         emit_fail(state, "search", exc)
         return
-    emit_ok(state, "search", [i.model_dump(mode="json") for i in items])
+    emit_ok(state, "search", [i.to_public_dict() for i in items])
 
 
 @index_app.command("du")
@@ -174,6 +193,34 @@ def index_dedupe(
         emit_fail(state, "dedupe", exc)
         return
     emit_ok(state, "dedupe", report)
+
+
+@index_app.command("export")
+def index_export(
+    ctx: typer.Context,
+    output: Path = typer.Argument(..., help="Output path for portable non-secret inventory JSON."),
+    remote: str = typer.Option("/", "--remote", help="Remote subtree to export."),
+    json: bool = JSON_OPT,
+    verbose: bool = VERBOSE_OPT,
+    quiet: bool = QUIET_OPT,
+    profile: str = PROFILE_OPT,
+) -> None:
+    """Export a portable non-secret inventory snapshot from the local index."""
+    state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    try:
+        res = MetadataIndex(state.profile).export_inventory(output, remote=remote)
+    except O2CloudError as exc:
+        emit_fail(state, "index export", exc)
+        return
+    emit_ok(
+        state,
+        "index export",
+        res,
+        human=(
+            f"exported {res['files']} files, {res['folders']} folders "
+            f"({format_bytes(res['total_bytes'])}) → {res['output']}"
+        ),
+    )
 
 
 def register(app: typer.Typer) -> None:

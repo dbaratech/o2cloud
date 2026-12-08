@@ -12,14 +12,16 @@ another account's session.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from .config import DEFAULT_PROFILE, state_dir
+from .errors import AuthError
 
 
 class SessionMetadata(BaseModel):
@@ -34,6 +36,7 @@ class SessionMetadata(BaseModel):
     account_id: str | None = None
     expires_at: datetime | None = None
     keyring_key: str = "token"
+    source: Literal["keyring", "env"] = "keyring"
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     def is_expired(self, *, skew_seconds: int = 60) -> bool:
@@ -54,11 +57,11 @@ def session_file(profile: str = DEFAULT_PROFILE) -> Path:
 
 
 def load_session(profile: str = DEFAULT_PROFILE) -> SessionMetadata | None:
-    """Load session metadata for *profile*, or ``None`` if none is stored."""
+    """Load session metadata for *profile*, or ``None`` if none is stored or readable."""
     path = session_file(profile)
-    if not path.exists():
-        return None
     try:
+        if not path.exists():
+            return None
         raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
@@ -66,11 +69,55 @@ def load_session(profile: str = DEFAULT_PROFILE) -> SessionMetadata | None:
 
 
 def save_session(meta: SessionMetadata) -> Path:
-    """Persist non-secret session metadata; returns the path written."""
+    """Persist non-secret session metadata with user-only permissions; returns the path written."""
     path = session_file(meta.profile)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(meta.model_dump_json(indent=2), encoding="utf-8")
+    with contextlib.suppress(OSError):
+        path.parent.chmod(0o700)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(meta.model_dump_json(indent=2), encoding="utf-8")
+    with contextlib.suppress(OSError):
+        tmp.chmod(0o600)
+    tmp.replace(path)
     return path
+
+
+def verify_session_scope(
+    meta: SessionMetadata | None,
+    *,
+    expected_base_url: str,
+    expected_account_id: str | None = None,
+) -> None:
+    """Reject silent reuse of a stored session across different origins or verified accounts."""
+    if meta is None:
+        return
+    if meta.base_url and expected_base_url:
+        stored_origin = meta.base_url.rstrip("/").lower()
+        want_origin = expected_base_url.rstrip("/").lower()
+        if stored_origin != want_origin:
+            raise AuthError(
+                f"stored session for profile '{meta.profile}' belongs to origin {meta.base_url!r}, "
+                f"not {expected_base_url!r} — use a separate --profile or re-login",
+                detail={
+                    "profile": meta.profile,
+                    "stored_base_url": meta.base_url,
+                    "expected_base_url": expected_base_url,
+                },
+            )
+    if (
+        meta.account_id
+        and expected_account_id
+        and meta.account_id.strip() != expected_account_id.strip()
+    ):
+        raise AuthError(
+            f"stored session for profile '{meta.profile}' belongs to account "
+            f"{meta.account_id!r}, not {expected_account_id!r} — use a separate --profile",
+            detail={
+                "profile": meta.profile,
+                "stored_account_id": meta.account_id,
+                "expected_account_id": expected_account_id,
+            },
+        )
 
 
 def clear_session(profile: str = DEFAULT_PROFILE) -> bool:
@@ -88,4 +135,5 @@ __all__ = [
     "load_session",
     "save_session",
     "clear_session",
+    "verify_session_scope",
 ]

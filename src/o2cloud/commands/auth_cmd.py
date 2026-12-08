@@ -14,12 +14,30 @@ import typer
 
 from ..auth import oidc
 from ..errors import O2CloudError, UsageError
+from ..i18n import t
 from ..secrets import SecretStore
 from ..service import O2CloudService
-from ..session import clear_session
+from ..session import clear_session, save_session
 from ..state import emit_fail, emit_ok
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
 from ._run import build_service, run
+
+
+class _CandidateSecretStore(SecretStore):
+    """In-memory secret store used to verify candidate credentials before persisting (P1-06)."""
+
+    def __init__(self, profile: str) -> None:
+        super().__init__(profile)
+        self._data: dict[str, str] = {}
+
+    def get(self, key: str) -> str | None:
+        return self._data.get(key)
+
+    def set(self, key: str, value: str) -> None:
+        self._data[key] = value
+
+    def delete(self, key: str) -> bool:
+        return self._data.pop(key, None) is not None
 
 
 def _read_stdin_secret(label: str) -> str:
@@ -69,16 +87,45 @@ def login(
         )
     secrets = SecretStore(state.profile)
     try:
+        verified_account_id: str | None = None
         if import_token is not None:
             raw_token = _read_stdin_secret("token") if import_token == "-" else import_token
-            meta = oidc.import_token(state.config, secrets, raw_token, profile=state.profile)
             mode = "import-token"
+            if verify:
+                # Validate candidate in memory BEFORE overwriting existing keyring session (P1-06).
+                cand = _CandidateSecretStore(state.profile)
+                cand_token = oidc.extract_validation_key(raw_token)
+                cand.store_token(cand_token)
+                svc = O2CloudService(state.config, cand)
+                try:
+                    acct = svc.whoami()
+                finally:
+                    svc.close()
+                verified_account_id = acct.account_id
+            meta = oidc.import_token(state.config, secrets, raw_token, profile=state.profile)
+            if verified_account_id:
+                meta.account_id = verified_account_id
+                save_session(meta)
         elif import_cookie is not None:
             raw_cookie = (
                 _read_stdin_secret("cookie header") if import_cookie == "-" else import_cookie
             )
-            meta = oidc.import_cookie(state.config, secrets, raw_cookie, profile=state.profile)
             mode = "import-cookie"
+            if verify:
+                cand = _CandidateSecretStore(state.profile)
+                parsed_cookie = oidc.extract_cookie_header(raw_cookie)
+                parsed_tok = oidc.extract_validation_key(parsed_cookie)
+                cand.store_token(parsed_tok, cookie=parsed_cookie)
+                svc = O2CloudService(state.config, cand)
+                try:
+                    acct = svc.whoami()
+                finally:
+                    svc.close()
+                verified_account_id = acct.account_id
+            meta = oidc.import_cookie(state.config, secrets, raw_cookie, profile=state.profile)
+            if verified_account_id:
+                meta.account_id = verified_account_id
+                save_session(meta)
         else:
             meta = oidc.login(
                 state.config,
@@ -88,6 +135,16 @@ def login(
                 headless=headless,
             )
             mode = "browser"
+            if verify:
+                svc = build_service(state)
+                try:
+                    acct = svc.whoami()
+                finally:
+                    svc.close()
+                verified_account_id = acct.account_id
+                if verified_account_id:
+                    meta.account_id = verified_account_id
+                    save_session(meta)
 
         payload: dict[str, object] = {
             "profile": meta.profile,
@@ -95,14 +152,9 @@ def login(
             "mode": mode,
         }
         if verify:
-            svc = build_service(state)
-            try:
-                acct = svc.whoami()
-            finally:
-                svc.close()
             payload["verified"] = True
-            if acct.account_id:
-                payload["account_id"] = acct.account_id
+            if verified_account_id:
+                payload["account_id"] = verified_account_id
     except O2CloudError as exc:
         emit_fail(state, "login", exc)
         return
@@ -111,7 +163,7 @@ def login(
         state,
         "login",
         payload,
-        human=f"logged in (profile: {meta.profile}, via {mode}){suffix}",
+        human=t("logged_in", profile=meta.profile, mode=mode, suffix=suffix),
     )
 
 
@@ -130,7 +182,7 @@ def logout(
         state,
         "logout",
         {"profile": state.profile, "cleared": True, "session_removed": removed},
-        human=f"logged out (profile: {state.profile})",
+        human=t("logged_out", profile=state.profile),
     )
 
 

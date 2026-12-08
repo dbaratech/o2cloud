@@ -53,7 +53,7 @@ Documentation = "https://github.com/dbaratech/o2cloud#readme"
 Issues = "https://github.com/dbaratech/o2cloud/issues"
 
 [project.scripts]
-o2cloud = "o2cloud.cli:app"
+o2cloud = "o2cloud.cli:entrypoint"
 
 [tool.hatch.version]
 path = "src/o2cloud/__init__.py"

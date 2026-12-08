@@ -132,6 +132,7 @@ def test_dedupe_audit_keep_policies_and_safe_trash() -> None:
                 "etag": "same-etag",
                 "date": 100,
                 "mediatype": "file",
+                "url": "/sapi/download/file?action=get&k=dup1",
             },
             "2": {
                 "id": "2",
@@ -140,6 +141,7 @@ def test_dedupe_audit_keep_policies_and_safe_trash() -> None:
                 "etag": "uniq",
                 "date": 200,
                 "mediatype": "file",
+                "url": "/sapi/download/file?action=get&k=uniq2",
             },
             "3": {
                 "id": "3",
@@ -148,11 +150,18 @@ def test_dedupe_audit_keep_policies_and_safe_trash() -> None:
                 "etag": "same-etag",
                 "date": 300,
                 "mediatype": "file",
+                "url": "/sapi/download/file?action=get&k=dup3",
             },
         }
         return _ok({"files": [catalog[i] for i in ids if i in catalog]})
 
     file_post = respx.post(f"{SAPI}/media/file").mock(side_effect=_detail)
+    respx.get("https://cloud.o2online.es/sapi/download/file?action=get&k=dup1").mock(
+        return_value=httpx.Response(200, content=b"x" * 500)
+    )
+    respx.get("https://cloud.o2online.es/sapi/download/file?action=get&k=dup3").mock(
+        return_value=httpx.Response(200, content=b"x" * 500)
+    )
 
     # Read-only audit by etag keeps oldest (id 1) and flags id 3.
     r_audit = runner.invoke(app, ["dedupe", "/", "--by", "etag", "--keep", "oldest", "--json"])

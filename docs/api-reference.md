@@ -214,3 +214,29 @@ OTP** (`acr_values=2`). Options, best first:
 
 - IdP host `t3.o2online.es/acceso/`, assets under `/acceso/images`, font `OnAir-Regular.woff2`.
 - SAPI host `cloud.o2online.es`, namespace `/sapi/`.
+
+## SAPI capability status & pending capture evidence (`src/o2cloud/capabilities.py`)
+
+`o2cloud` keeps a machine-readable capability registry (`src/o2cloud/capabilities.py`, also exposed
+at `GET /api/v1/capabilities` in `o2cloud serve web`) separating confirmed endpoints from
+bundle-observed actions awaiting sanitized live HAR evidence:
+
+| Capability | Status | Notes / Required Evidence |
+| --- | --- | --- |
+| File CRUD, rename/move, server-side copy, soft/hard delete | `supported` | Confirmed live; 4 GiB upload limit enforced in dry-run & live; `get-validation-status` classified explicitly. |
+| Folder same-parent rename | `supported` | Confirmed via `POST /sapi/media/folder?action=save`. |
+| Cross-parent folder move (native SAPI) | `pending_capture` | Needs sanitized live HAR confirming `parentid` mutation & overwrite semantics. |
+| Cross-parent folder move (`mv --copy-and-trash`) | `composed` | Safe 3-step `copy_detailed → verify_tree → soft-delete source` workflow gated on explicit flag. |
+| Share media-set (single/multi-item) & folder links | `supported` | Verified server expiry (`expiry_confirmed`); partial expiry-update failure preserves `id` + `revoke_hint` (exit `8`). |
+| Share passwords / recipient ACLs | `pending_capture` | Needs live capture proving payload fields & server enforcement. |
+| Trash paginated list, batch restore & confirmed empty | `supported` | Ambiguous numeric IDs across folder/media raise `ConflictError` unless `--type` is provided. |
+| Trash selective permanent delete / custom restore destination | `pending_capture` | Needs live capture proving selective purge / target-path payload. |
+| Albums read (`labels`) | `supported` | `POST /sapi/label?action=get`. |
+| Albums write & membership, file revisions, thumbnails, ZIP download, email export | `pending_capture` | Bundle-observed only; blocked from claiming support until sanitized live captures exist. Email export is an external action and will require separate opt-in permission. |
+
+## Local Product HTTP API v1 (separate from SAPI and WebDAV)
+
+`o2cloud serve web` exposes a versioned, loopback-only Product HTTP API under `/api/v1/...` with a
+machine-readable OpenAPI 3.1 document at `GET /api/v1/openapi.json` (protected by a per-session
+`X-O2Cloud-Token` header; zero O2 credentials leave the local backend). It is strictly separated
+from both raw O2 SAPI and the RFC 4918 WebDAV bridge (`o2cloud serve webdav`).

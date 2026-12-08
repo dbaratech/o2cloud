@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import typer
 
-from ..errors import NotFoundError, O2CloudError
+from ..errors import NotFoundError, O2CloudError, PartialBatchError, UsageError
 from ..paths import normalize_remote
 from ..service import O2CloudService
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
@@ -16,7 +16,9 @@ share_app = typer.Typer(no_args_is_help=True, help="Manage share links for files
 @share_app.command("create")
 def share_create(
     ctx: typer.Context,
-    remote: str = typer.Argument(..., help="Remote file or folder to share."),
+    remotes: list[str] = typer.Argument(
+        ..., help="One remote folder, or one or more remote files to share as a media set."
+    ),
     expires: str | None = typer.Option(None, "--expires", help="Expiry (ISO-8601), if supported."),
     description: str = typer.Option(
         "", "--description", "-d", help="Optional description for a media-set share."
@@ -26,28 +28,59 @@ def share_create(
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Create a share link for a remote file or folder."""
+    """Create a share link for a folder or one/more media files with verified expiry."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
-        norm = normalize_remote(remote)
-        if norm != "/":
-            try:
-                folder_id = svc.resolver.resolve_folder(norm)
-            except NotFoundError:
-                folder_id = None
-            if folder_id is not None:
-                link = svc.share.create(
-                    folder_id, expires_at=expires, description=description, is_folder=True
-                )
-                return link.model_dump(mode="json")
-        item = svc.resolver.resolve_item(remote)
-        link = svc.share.create(
-            item.id, expires_at=expires, description=description, is_folder=False
-        )
-        return link.model_dump(mode="json")
+        if len(remotes) == 1:
+            remote = remotes[0]
+            norm = normalize_remote(remote)
+            if norm != "/":
+                try:
+                    folder_id = svc.resolver.resolve_folder(norm)
+                except NotFoundError:
+                    folder_id = None
+                if folder_id is not None:
+                    link = svc.share.create(
+                        folder_id, expires_at=expires, description=description, is_folder=True
+                    )
+                    return link.model_dump(mode="json")
+            item = svc.resolver.resolve_item(remote)
+            link = svc.share.create(
+                item.id, expires_at=expires, description=description, is_folder=False
+            )
+        else:
+            item_ids: list[str] = []
+            for r in remotes:
+                norm = normalize_remote(r)
+                if norm != "/" and svc._safe_folder_exists(norm):
+                    raise UsageError(
+                        f"multi-item share supports media files only (got folder {r!r})"
+                    )
+                item_ids.append(svc.resolver.resolve_item(r).id)
+            link = svc.share.create_media_set(item_ids, expires_at=expires, description=description)
 
-    run(state, "share", _op)
+        payload = link.model_dump(mode="json")
+        if link.expiry_status == "update_failed":
+            payload["revoke_hint"] = f"o2cloud share revoke {link.id}"
+            raise PartialBatchError(
+                f"share link {link.id} was created, but applying --expires failed: "
+                f"{link.expiry_error or 'unknown error'} "
+                f"(revoke with 'o2cloud share revoke {link.id}')",
+                detail=payload,
+            )
+        return payload
+
+    def _human(d: dict[str, object]) -> str:
+        url = d.get("url") or d.get("id")
+        exp = d.get("expires_at")
+        if d.get("expiry_confirmed") and exp:
+            return f"{url} (expires: {exp})"
+        if expires is not None and not d.get("expiry_confirmed"):
+            return f"{url} (expiry requested but not confirmed by server)"
+        return str(url)
+
+    run(state, "share", _op, human=_human)
 
 
 @share_app.command("list")

@@ -8,6 +8,9 @@ documented in ``docs/api-reference.md``.
 
 from __future__ import annotations
 
+import contextlib
+import sys
+
 import typer
 
 from . import __version__
@@ -15,9 +18,12 @@ from .commands import (
     account_cmd,
     auth_cmd,
     config_cmd,
+    daemon_cmd,
+    desktop_cmd,
     doctor_cmd,
     files_cmd,
     index_cmd,
+    jobs_cmd,
     labels_cmd,
     mcp_cmd,
     serve_cmd,
@@ -27,7 +33,9 @@ from .commands import (
     tui_cmd,
 )
 from .commands._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT
+from .errors import O2CloudError, UsageError
 from .logging import setup_logging
+from .output import emit_error
 from .state import AppState
 
 app = typer.Typer(
@@ -49,25 +57,29 @@ app = typer.Typer(
         "stored only in the OS keyring."
     ),
     epilog=(
-        "[bold]Examples[/bold]\n"
-        "  o2cloud login                 # browser-assisted login (SMS OTP)\n"
-        "  pbpaste | o2cloud login --import-cookie - --verify\n"
-        "  o2cloud doctor                # check config, credentials, and session\n"
-        "  o2cloud quota --counts        # storage usage + item counts\n"
-        "  o2cloud ls / --sort size      # list root sorted by size\n"
-        "  o2cloud du / --max-depth 1    # storage breakdown by subfolder\n"
-        "  o2cloud tui /                 # interactive ncdu-style storage explorer\n"
-        "  o2cloud dedupe / --by etag    # audit duplicate files & wasted bytes\n"
-        "  o2cloud index refresh /       # build local SQLite WAL cache for --cache\n"
-        "  o2cloud upload ./photos --to / --recursive --bwlimit 10M --dry-run\n"
-        "  o2cloud download /photos --to ./ --recursive --resume\n"
-        "  o2cloud verify ./backup /backup --exclude '*.tmp'\n"
-        "  o2cloud sync ./backup /backup --two-way --watch --interval 120\n"
-        "  o2cloud serve webdav --read-only  # mount via Finder / rclone on 127.0.0.1:8080\n"
-        "  o2cloud mcp                   # JSON-RPC stdio MCP server (read-only by default)\n"
-        "  o2cloud quota --json          # machine-readable (for agents/scripts)\n\n"
+        "[bold]Quickstart (POSIX / PowerShell)[/bold]\n"
+        "  o2cloud login                                      # browser SMS OTP\n"
+        "  pbpaste | o2cloud login --import-cookie - --verify # macOS clipboard\n"
+        "  Get-Clipboard | o2cloud login --import-cookie - --verify  # PowerShell\n"
+        "  o2cloud doctor                                     # check config & session\n\n"
+        "[bold]Browse & verify[/bold]\n"
+        "  o2cloud quota --counts --json\n"
+        "  o2cloud ls / --sort size\n"
+        "  o2cloud du / --max-depth 1\n"
+        "  o2cloud verify ./backup /backup --verify-content\n"
+        "  o2cloud dedupe / --by etag\n\n"
+        "[bold]Transfers & sync[/bold]\n"
+        "  o2cloud upload ./photos --to / -r --bwlimit 10M --dry-run\n"
+        "  o2cloud download /photos --to ./ -r --resume\n"
+        "  o2cloud sync ./backup /backup --two-way --dry-run\n\n"
+        "[bold]Offline index, TUI, WebDAV & MCP[/bold]\n"
+        "  o2cloud index refresh / && o2cloud tui / --cache\n"
+        "  o2cloud serve webdav --read-only                   # 127.0.0.1:8080\n"
+        "  o2cloud mcp                                        # stdio JSON-RPC (read-only)\n\n"
         "[bold]Exit codes[/bold]  0 ok · 1 usage · 2 auth · 3 not-found · 4 conflict · "
         "5 network · 6 rate-limited · 7 quota · 8 partial-batch\n\n"
+        "Note: cat (raw bytes), tui, mcp, and serve webdav are interactive/streaming "
+        "and do not emit --json envelopes.\n"
         "Discover more: [cyan]o2cloud <command> --help[/cyan] · "
         "shell completion: [cyan]o2cloud --install-completion[/cyan]"
     ),
@@ -109,12 +121,71 @@ share_cmd.register(app)
 trash_cmd.register(app)
 labels_cmd.register(app)
 config_cmd.register(app)
+daemon_cmd.register(app)
+desktop_cmd.register(app)
 doctor_cmd.register(app)
 index_cmd.register(app)
+jobs_cmd.register(app)
 mcp_cmd.register(app)
 serve_cmd.register(app)
 tui_cmd.register(app)
 
 
+def _ensure_utf8_streams() -> None:
+    """Configure UTF-8 stdio so non-ASCII filenames never fail on Windows pipes (P1-03)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            with contextlib.suppress(OSError, ValueError):
+                reconf(encoding="utf-8", errors="replace")
+
+
+def _infer_command_name(argv: list[str]) -> str:
+    for arg in argv:
+        if not arg.startswith("-"):
+            return arg
+    return "o2cloud"
+
+
+def entrypoint(argv: list[str] | None = None) -> None:
+    """Console entry point normalizing Typer/Click parser errors to exit 1 + JSON (P1-03).
+
+    Click defaults to exit code 2 for CLI parse errors, which collides with our
+    frozen exit code 2 (Authentication failure). This wrapper guarantees exit 1
+    for all parser/usage errors and emits a valid JSON error envelope on stdout
+    whenever ``--json`` is present in *argv*.
+    """
+    _ensure_utf8_streams()
+    args = list(sys.argv[1:] if argv is None else argv)
+    wants_json = "--json" in args
+    cmd_name = _infer_command_name(args)
+    try:
+        app(args=args, standalone_mode=False)
+    except typer.Exit as exc:
+        raise SystemExit(exc.exit_code) from None
+    except typer.Abort:
+        raise SystemExit(1) from None
+    except O2CloudError as exc:
+        stream = sys.stdout if wants_json else sys.stderr
+        code = emit_error(cmd_name, exc, json_mode=wants_json, out=stream)
+        raise SystemExit(code) from None
+    except Exception as exc:
+        # Handle Click / Typer parser exceptions (ClickException / UsageError / NoSuchOption)
+        # across both click-backed and vendored typer._click without importing click directly.
+        fmt = getattr(exc, "format_message", None)
+        if callable(fmt) and hasattr(exc, "exit_code"):
+            raw_exit = getattr(exc, "exit_code", 1)
+            if raw_exit == 0:
+                raise SystemExit(0) from None
+            err = UsageError(str(fmt()))
+            stream = sys.stdout if wants_json else sys.stderr
+            code = emit_error(cmd_name, err, json_mode=wants_json, out=stream)
+            raise SystemExit(code) from None
+        raise
+
+
 if __name__ == "__main__":  # pragma: no cover
-    app()
+    entrypoint()
+
+
+__all__ = ["app", "entrypoint"]

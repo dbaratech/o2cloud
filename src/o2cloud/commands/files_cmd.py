@@ -13,7 +13,7 @@ from typing import Any
 
 import typer
 
-from ..errors import ConflictError, O2CloudError, UsageError
+from ..errors import ConflictError, O2CloudError, PartialBatchError, UsageError
 from ..index import MetadataIndex
 from ..output import BatchItem, format_bytes, parse_size
 from ..progress import make_transfer_progress
@@ -86,6 +86,15 @@ def ls(
     max_size: str | None = typer.Option(
         None, "--max-size", help="Maximum file size (e.g. 50M, 2GiB)."
     ),
+    cache: bool = typer.Option(
+        False,
+        "--cache",
+        help="Read directory listing offline from the local SQLite index.",
+    ),
+    limit: int | None = typer.Option(
+        None, "--limit", help="Return one paginated page of N items with opaque next_cursor."
+    ),
+    cursor: str | None = typer.Option(None, "--cursor", help="Opaque pagination cursor."),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -95,11 +104,57 @@ def ls(
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     min_b = _parse_size_opt(state, "ls", min_size)
     max_b = _parse_size_opt(state, "ls", max_size)
+    if cache:
+        try:
+            idx = MetadataIndex(state.profile)
+            if limit is not None or cursor is not None:
+                page = idx.list_dir_page(
+                    remote,
+                    limit=limit if limit is not None else 100,
+                    cursor=cursor,
+                    sort=sort,
+                    reverse=reverse,
+                    mediatype=item_type,
+                    min_size=min_b,
+                    max_size=max_b,
+                )
+                emit_ok(state, "ls", page.to_dict(item_serializer=lambda i: i.to_public_dict()))
+                return
+            entries = idx.list_dir(
+                remote,
+                sort=sort,
+                reverse=reverse,
+                mediatype=item_type,
+                min_size=min_b,
+                max_size=max_b,
+            )
+        except O2CloudError as exc:
+            emit_fail(state, "ls", exc)
+            return
+        emit_ok(state, "ls", [i.to_public_dict() for i in entries])
+        return
+    if limit is not None or cursor is not None:
+        run(
+            state,
+            "ls",
+            lambda svc: svc.list_dir_page(
+                remote,
+                limit=limit if limit is not None else 100,
+                cursor=cursor,
+                detail=detail,
+                sort=sort,
+                reverse=reverse,
+                mediatype=item_type,
+                min_size=min_b,
+                max_size=max_b,
+            ).to_dict(item_serializer=lambda i: i.to_public_dict()),
+        )
+        return
     run(
         state,
         "ls",
         lambda svc: [
-            i.model_dump(mode="json")
+            i.to_public_dict()
             for i in svc.list_dir(
                 remote,
                 detail=detail,
@@ -140,7 +195,7 @@ def tree(
         state,
         "tree",
         lambda svc: [
-            i.model_dump(mode="json")
+            i.to_public_dict()
             for i in svc.tree(remote, detail=detail, max_depth=max_depth, mediatype=item_type)
         ],
     )
@@ -156,7 +211,7 @@ def stat(
 ) -> None:
     """Show metadata for a remote file or folder."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
-    run(state, "stat", lambda svc: svc.stat(remote).model_dump(mode="json"))
+    run(state, "stat", lambda svc: svc.stat(remote).to_public_dict())
 
 
 def upload(
@@ -308,6 +363,14 @@ def mv(
     ctx: typer.Context,
     src: str = typer.Argument(..., help="Source remote path."),
     dst: str = typer.Argument(..., help="Destination remote path."),
+    copy_and_trash: bool = typer.Option(
+        False,
+        "--copy-and-trash",
+        help=(
+            "For cross-parent folder moves (not natively confirmed on SAPI), run the safe "
+            "recoverable copy → verify → trash-source workflow."
+        ),
+    ),
     force: bool = _FORCE,
     skip: bool = _SKIP,
     rename: bool = _RENAME,
@@ -321,6 +384,8 @@ def mv(
     policy = _conflict_policy(state, "mv", force=force, skip=skip, rename=rename)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
+        if copy_and_trash:
+            return svc.move_folder_safe(src, dst, policy=policy, confirm_trash_source=True)
         status = svc.move(src, dst, policy=policy)
         return {"moved": src, "to": dst, "status": status}
 
@@ -419,16 +484,33 @@ def verify(
         "-x",
         help="Exclude matching relative paths or names (glob; repeatable).",
     ),
+    verify_content: bool = typer.Option(
+        False,
+        "--verify-content",
+        help="Stream remote bytes and compare SHA-256 hashes (instead of metadata-only size).",
+    ),
+    max_content_bytes: str | None = typer.Option(
+        None,
+        "--max-content-bytes",
+        help="Skip content hashing for files larger than this size (e.g. 100M).",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Verify local file/directory contents against remote (read-only; exit 4 on diff)."""
+    """Verify local file/directory against remote (metadata-only or --verify-content SHA-256)."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    max_cb = _parse_size_opt(state, "verify", max_content_bytes)
     svc = build_service(state)
     try:
-        report = svc.verify(local, remote, exclude=exclude or ())
+        report = svc.verify(
+            local,
+            remote,
+            exclude=exclude or (),
+            verify_content=verify_content,
+            max_content_bytes=max_cb,
+        )
     except O2CloudError as exc:
         emit_fail(state, "verify", exc)
         return
@@ -482,21 +564,49 @@ def rm(
     ctx: typer.Context,
     remote: str = typer.Argument(..., help="Remote path to delete."),
     permanent: bool = typer.Option(
-        False, "--permanent", help="Delete permanently instead of moving to trash."
+        False,
+        "--permanent",
+        help="Delete permanently instead of moving to trash (requires --yes).",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Explicit confirmation required when --permanent is set.",
     ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Delete a remote item (to trash by default)."""
+    """Delete a remote item (to trash by default; --permanent requires --yes)."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    if permanent and not yes:
+        emit_fail(
+            state,
+            "rm",
+            UsageError(
+                f"permanent deletion of '{remote}' (profile={state.profile}) is irreversible — "
+                "pass --yes to confirm or omit --permanent to move to trash",
+                detail={"remote": remote, "profile": state.profile, "permanent": True},
+            ),
+        )
 
     def _op(svc: O2CloudService) -> dict[str, object]:
         svc.remove(remote, permanent=permanent)
-        return {"removed": remote, "permanent": permanent}
+        return {
+            "removed": remote,
+            "permanent": permanent,
+            "profile": state.profile,
+            "recoverable": not permanent,
+        }
 
-    run(state, "rm", _op, human=f"removed {remote}")
+    label = (
+        f"permanently removed {remote} (profile={state.profile})"
+        if permanent
+        else f"moved {remote} to trash (profile={state.profile})"
+    )
+    run(state, "rm", _op, human=label)
 
 
 def search(
@@ -528,6 +638,10 @@ def search(
         "--cache",
         help="Query the local SQLite index offline (populate with 'o2cloud index refresh').",
     ),
+    limit: int | None = typer.Option(
+        None, "--limit", help="Return one paginated page of N items with opaque next_cursor."
+    ),
+    cursor: str | None = typer.Option(None, "--cursor", help="Opaque pagination cursor."),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -539,7 +653,21 @@ def search(
     max_b = _parse_size_opt(state, "search", max_size)
     if cache:
         try:
-            hits = MetadataIndex(state.profile).search(
+            idx = MetadataIndex(state.profile)
+            if limit is not None or cursor is not None:
+                page = idx.search_page(
+                    query,
+                    folder=in_folder,
+                    mediatype=item_type,
+                    use_glob=use_glob,
+                    min_size=min_b,
+                    max_size=max_b,
+                    limit=limit if limit is not None else 100,
+                    cursor=cursor,
+                )
+                emit_ok(state, "search", page.to_dict(item_serializer=lambda i: i.to_public_dict()))
+                return
+            hits = idx.search(
                 query,
                 folder=in_folder,
                 mediatype=item_type,
@@ -550,13 +678,29 @@ def search(
         except O2CloudError as exc:
             emit_fail(state, "search", exc)
             return
-        emit_ok(state, "search", [i.model_dump(mode="json") for i in hits])
+        emit_ok(state, "search", [i.to_public_dict() for i in hits])
+        return
+    if limit is not None or cursor is not None:
+        run(
+            state,
+            "search",
+            lambda svc: svc.search_page(
+                query,
+                folder=in_folder,
+                mediatype=item_type,
+                use_glob=use_glob,
+                min_size=min_b,
+                max_size=max_b,
+                limit=limit if limit is not None else 100,
+                cursor=cursor,
+            ).to_dict(item_serializer=lambda i: i.to_public_dict()),
+        )
         return
     run(
         state,
         "search",
         lambda svc: [
-            i.model_dump(mode="json")
+            i.to_public_dict()
             for i in svc.search(
                 query,
                 folder=in_folder,
@@ -640,15 +784,26 @@ def dedupe(
         "--cache",
         help="Run read-only audit against the local SQLite index offline.",
     ),
+    plan_id: str | None = typer.Option(
+        None,
+        "--plan-id",
+        help="Require the dedupe audit plan_id to match before trashing confirmed duplicates.",
+    ),
+    max_content_bytes: str | None = typer.Option(
+        None,
+        "--max-content-bytes",
+        help="Skip SHA-256 content verification for candidates larger than this size.",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Detect duplicate remote files (read-only audit by default)."""
+    """Detect duplicate remote files (candidate audit by default; SHA-256 proof to trash)."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     min_b = _parse_size_opt(state, "dedupe", min_size)
     max_b = _parse_size_opt(state, "dedupe", max_size)
+    max_cb = _parse_size_opt(state, "dedupe", max_content_bytes)
     if trash_duplicates and cache:
         emit_fail(
             state,
@@ -671,10 +826,9 @@ def dedupe(
             return
         emit_ok(state, "dedupe", report)
         return
-    run(
-        state,
-        "dedupe",
-        lambda svc: svc.dedupe(
+
+    def _op(svc: O2CloudService) -> dict[str, Any]:
+        rep = svc.dedupe(
             remote,
             by=by,
             keep=keep,
@@ -682,8 +836,22 @@ def dedupe(
             dry_run=dry_run,
             min_size=min_b,
             max_size=max_b,
-        ),
-    )
+            expected_plan_id=plan_id,
+            max_content_bytes=max_cb,
+        )
+        if rep.get("failed"):
+            raise PartialBatchError(
+                f"dedupe completed with {len(rep['failed'])} failed trash operation(s)",
+                detail=rep,
+            )
+        if rep.get("blocked"):
+            raise ConflictError(
+                f"dedupe blocked {len(rep['blocked'])} candidate(s) (content mismatch or changed)",
+                detail=rep,
+            )
+        return rep
+
+    run(state, "dedupe", _op)
 
 
 def register(app: typer.Typer) -> None:

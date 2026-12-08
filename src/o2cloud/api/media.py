@@ -19,7 +19,10 @@ from __future__ import annotations
 import builtins
 import fnmatch
 import json
+import time
+import unicodedata
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +48,15 @@ _TYPE_PLURAL = {
     "video": "videos",
     "audio": "audios",
 }
+
+
+@dataclass
+class InventoryResult:
+    """Paginated listing outcome carrying completeness metadata (P0-02)."""
+
+    items: builtins.list[MediaItem] = field(default_factory=list)
+    complete: bool = True
+    reasons: builtins.list[str] = field(default_factory=list)
 
 
 def _maybe_int(value: str) -> int | str:
@@ -78,21 +90,25 @@ class MediaApi:
         data = self._client.get("/media", params=params)
         return MediaListing.model_validate(data)
 
-    def list_all(
+    def list_all_with_status(
         self,
         *,
         page_size: int = 100,
         folder_id: str | None = None,
         max_pages: int = 1000,
-    ) -> builtins.list[MediaItem]:
-        """Paginate through :meth:`list` while ``more`` is ``True``.
+    ) -> InventoryResult:
+        """Paginate through :meth:`list` while ``more`` is ``True``, tracking completeness.
 
-        Includes a repeat-page guard: if the server repeats only already-seen item
-        ids (or returns an empty page), iteration stops cleanly.
+        Any early stop while ``more`` is still ``True`` (empty page, repeated page
+        with zero new ids, or hitting *max_pages*) marks ``complete=False`` with an
+        explicit machine-readable reason so callers like ``sync`` refuse destructive
+        deletions on partial inventories.
         """
         collected: builtins.list[MediaItem] = []
         seen_ids: set[str] = set()
+        reasons: builtins.list[str] = []
         offset = 0
+        more_remaining = False
         for _ in range(max_pages):
             listing = self.list(
                 limit=page_size,
@@ -100,6 +116,9 @@ class MediaApi:
                 offset=offset if offset > 0 else None,
             )
             if not listing.media:
+                if listing.more:
+                    reasons.append("empty_page_with_more")
+                more_remaining = False
                 break
             added = 0
             for item in listing.media:
@@ -109,10 +128,30 @@ class MediaApi:
                     seen_ids.add(item.id)
                 collected.append(item)
                 added += 1
-            if not listing.more or added == 0:
+            if not listing.more:
+                more_remaining = False
                 break
+            if added == 0:
+                reasons.append("repeated_page_with_more")
+                more_remaining = False
+                break
+            more_remaining = True
             offset += len(listing.media)
-        return collected
+        if more_remaining:
+            reasons.append("max_pages_reached")
+        return InventoryResult(items=collected, complete=not reasons, reasons=reasons)
+
+    def list_all(
+        self,
+        *,
+        page_size: int = 100,
+        folder_id: str | None = None,
+        max_pages: int = 1000,
+    ) -> builtins.list[MediaItem]:
+        """Paginate through :meth:`list` while ``more`` is ``True``."""
+        return self.list_all_with_status(
+            page_size=page_size, folder_id=folder_id, max_pages=max_pages
+        ).items
 
     def count(self, *, mediatype: str = "file") -> int:
         """Confirmed live: ``GET /sapi/media/<type>?action=count`` → integer count."""
@@ -167,12 +206,19 @@ class MediaApi:
             out.extend(MediaItem.model_validate(x) for x in raw)
         return out
 
-    def enrich(self, items: Sequence[MediaItem], *, only_missing_name: bool = False) -> None:
+    def enrich(
+        self,
+        items: Sequence[MediaItem],
+        *,
+        only_missing_name: bool = False,
+        errors_out: builtins.list[str] | None = None,
+    ) -> None:
         """Populate ``name``/``size``/``url``/``etag``/``folder_id`` on sparse items.
 
         Groups items by ``mediatype``, runs batch :meth:`get_many` per type, and
-        merges returned fields by id. Best-effort: any per-group :class:`O2CloudError`
-        leaves those items sparse rather than aborting the caller.
+        merges returned fields by id. When *errors_out* is provided, any failed
+        per-type detail fetch or unresolved item name is appended so callers can
+        detect incomplete metadata instead of silently treating items as renamed.
         """
         groups: dict[str, builtins.list[str]] = {}
         for it in items:
@@ -188,10 +234,19 @@ class MediaApi:
                         enriched[det.id] = det
             except O2CloudError as exc:
                 _log.debug("enrich: skipping mediatype=%s due to %s", mtype, exc.code)
+                if errors_out is not None:
+                    errors_out.append(f"enrich_failed:{mtype}:{exc.code}")
                 continue
         for it in items:
             d = enriched.get(it.id)
             if d is None:
+                if (
+                    errors_out is not None
+                    and it.mediatype != "folder"
+                    and not it.name
+                    and "missing_detail_metadata" not in errors_out
+                ):
+                    errors_out.append("missing_detail_metadata")
                 continue
             it.name = d.name or it.name
             it.size = d.size if d.size is not None else it.size
@@ -199,6 +254,15 @@ class MediaApi:
             it.etag = d.etag or it.etag
             it.contenttype = d.contenttype or it.contenttype
             it.folder_id = d.folder_id or it.folder_id
+            if d.date is not None and it.date is None:
+                it.date = d.date
+            if (
+                errors_out is not None
+                and it.mediatype != "folder"
+                and not it.name
+                and "missing_item_name" not in errors_out
+            ):
+                errors_out.append("missing_item_name")
 
     # --- upload choreography ---------------------------------------------
     def upload(
@@ -208,12 +272,16 @@ class MediaApi:
         remote_name: str | None = None,
         folder_id: str | None = None,
         on_progress: ProgressCallback | None = None,
+        poll_attempts: int = 3,
+        poll_interval_s: float = 0.0,
     ) -> UploadResult:
-        """Upload a file, then confirm it via the validation-status poll.
+        """Upload a file, then inspect and classify ``get-validation-status`` (P0-03).
 
         1. ``POST {UPLOAD_HOST}/sapi/upload?action=save`` (multipart, ``folderid``)
            → ``{success, id, etag, status, type}``.
-        2. ``POST /sapi/media?action=get-validation-status`` to confirm the new id.
+        2. Bounded poll of ``POST /sapi/media?action=get-validation-status`` to
+           classify ``validation_state`` as ``validated``, ``validation_pending``,
+           ``rejected``, or ``unknown`` (preserving ``id`` for reconciliation).
         """
         extra: dict[str, Any] = {}
         if folder_id is not None:
@@ -225,8 +293,47 @@ class MediaApi:
             on_progress=on_progress,
         )
         result = UploadResult.model_validate(raw)
-        if result.id:
-            self.validation_status([result.id])
+        if not result.id:
+            result.validation_state = "unknown"
+            return result
+
+        valid_codes = {"U", "VALID", "VALIDATED", "OK", "UPLOADED", "COMPLETED", "SUCCESS"}
+        reject_codes = {"E", "ERROR", "FAILED", "REJECTED", "INVALID", "INFECTED", "CORRUPT"}
+        attempts = max(1, poll_attempts)
+        for attempt in range(attempts):
+            try:
+                entries = self.validation_status([result.id])
+            except O2CloudError as exc:
+                result.validation_state = "unknown"
+                result.validation_detail = exc.message
+                return result
+
+            matched = next(
+                (e for e in entries if e.id == result.id), entries[0] if entries else None
+            )
+            if matched is None:
+                # Server returned empty validation list (async queue not yet visible or test mock).
+                if result.status and result.status.upper() in reject_codes:
+                    result.validation_state = "rejected"
+                    result.validation_detail = f"upload status={result.status}"
+                    return result
+                result.validation_state = "validated" if result.success else "validation_pending"
+                return result
+
+            raw_status = (matched.status or "").strip().upper()
+            if raw_status in valid_codes:
+                result.validation_state = "validated"
+                result.validation_detail = matched.status
+                return result
+            if raw_status in reject_codes:
+                result.validation_state = "rejected"
+                result.validation_detail = matched.status or "rejected by server validation"
+                return result
+            # Pending / processing status -> bounded retry.
+            result.validation_state = "validation_pending"
+            result.validation_detail = matched.status or "pending"
+            if attempt + 1 < attempts and poll_interval_s > 0:
+                time.sleep(poll_interval_s)
         return result
 
     def validation_status(self, ids: Sequence[str]) -> Sequence[ValidationEntry]:
@@ -327,7 +434,7 @@ class MediaApi:
         substring (default) or glob pattern (``use_glob=True``) over ``name``,
         ``id``, and ``path``.
         """
-        needle = query.casefold()
+        needle = unicodedata.normalize("NFC", query).casefold()
         items = self.list_all(page_size=limit, folder_id=folder_id)
         if mediatype is not None:
             items = [it for it in items if it.mediatype == mediatype]
@@ -336,9 +443,15 @@ class MediaApi:
         for item in items:
             haystacks = [item.name or "", item.id, item.path or ""]
             if use_glob:
-                matched = any(fnmatch.fnmatchcase(h.casefold(), needle) for h in haystacks if h)
+                matched = any(
+                    fnmatch.fnmatchcase(unicodedata.normalize("NFC", h).casefold(), needle)
+                    for h in haystacks
+                    if h
+                )
             else:
-                matched = any(needle in h.casefold() for h in haystacks)
+                matched = any(
+                    needle in unicodedata.normalize("NFC", h).casefold() for h in haystacks if h
+                )
             if matched:
                 out.append(item)
         return out

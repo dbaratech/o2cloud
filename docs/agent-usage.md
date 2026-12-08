@@ -52,7 +52,7 @@ import json, subprocess, os
 def o2(*args, cookie, token):
     env = {**os.environ, "O2CLOUD_COOKIE": cookie, "O2CLOUD_TOKEN": token}
     p = subprocess.run(["o2cloud", *args, "--json"], env=env,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8")
     out = json.loads(p.stdout) if p.stdout.strip() else {}
     return p.returncode, out
 
@@ -97,57 +97,81 @@ zero-dependency JSON-RPC 2.0 `stdio` MCP server that talks directly to `O2CloudS
 }
 ```
 
-- **Read-only by default:** only inspection tools (`whoami`, `quota`, `ls`, `tree`, `stat`, `du`,
-  `search`, `dedupe`, `index_status`, `labels`, `url`, `verify`, `share_list`, `trash_ls`, `doctor`)
-  and resources (`o2cloud://quota`, `o2cloud://root`, `o2cloud://labels`) are exposed.
-- **Opt-in mutations:** pass `--allow-write` to unlock `mkdir`, `upload`, `download`, `mv`, `cp`,
-  `share_create`, and `trash_restore`; pass `--allow-delete` to unlock `rm`, `share_revoke`, and
-  `trash_empty` (which still requires `confirm: true`).
-- **Offline cache support:** pass `"cache": true` to `o2cloud_search`, `o2cloud_du`, or
-  `o2cloud_dedupe` (or call `o2cloud_index_status`) to query the local SQLite index with zero SAPI
-  traffic.
-- **Inspect active tools:** `o2cloud mcp --list-tools --json` prints the exact schema list enabled
-  for the selected flags.
-- **Clean stdio stream:** stdout carries only newline-delimited JSON-RPC 2.0 messages; all logs go
-  to stderr with secret redaction active.
+- **Read-only by default:** only inspection tools (`whoami`, `account`, `quota`, `ls`, `tree`,
+  `stat`, `du`, `search`, `dedupe`, `index_status`, `sync_status`, `sync_plan`, `read_text`,
+  `jobs_list`, `jobs_show`, `labels`, `url`, `verify`, `share_list`, `trash_ls`, `doctor`) and
+  resources (`o2cloud://quota`, `o2cloud://root`, `o2cloud://labels`) are exposed.
+- **Strict validation & local confinement:** arguments are validated against each tool's
+  `inputSchema` before touching disk or SAPI. Pass `--allow-local-root <dir>` (repeatable) to
+  confine all local filesystem access (`upload`, `download`, `verify`, `sync_*`).
+- **Batch & verify error propagation:** partial batch failures/conflicts and failed `o2cloud_verify`
+  checks set `isError: true` while preserving full per-item JSON in `content` and
+  `structuredContent` (MCP 2025-03-26).
+- **Allow-listed public DTOs:** `ls`, `tree`, `stat`, `search`, and `o2cloud://root` strip signed
+  download `url`s; call `o2cloud_url` explicitly when a signed URL is needed.
+- **Opt-in mutations:** pass `--allow-write` to unlock `mkdir`, `index_refresh`, `upload`,
+  `download`, `mv`, `cp`, `share_create`, and `trash_restore`; pass `--allow-delete` to unlock
+  `rm`, `share_revoke`, and `trash_empty` (which still requires `confirm: true`).
+- **Offline cache & pagination:** pass `"cache": true` and optional `"limit"` / `"cursor"` to
+  `o2cloud_ls` or `o2cloud_search` (and `"cache": true` to `du`/`dedupe`) to query SQLite offline.
+- **Inspect active tools:** `o2cloud mcp --list-tools --json` prints the exact schema and MCP
+  annotations enabled for the selected flags.
+- **Clean UTF-8 stdio stream:** stdout carries only newline-delimited UTF-8 JSON-RPC 2.0 messages;
+  all logs go to stderr with secret redaction active.
 
-## 7. Command cheatsheet (all except `cat`, `tui`, `mcp`, `serve webdav` accept `--json`)
+## 7. Command cheatsheet (all except `cat`, `tui`, `mcp`, `serve webdav`, `serve web` accept `--json`)
 
 - **Auth & diagnostics:** `login [--import-cookie <hdr|->] [--verify]` · `logout` · `whoami` ·
   `doctor [--online|--offline]`
 - **Account & usage:** `account` · `quota [--counts]` · `du [remote] [-L N] [--cache]` ·
-  `dedupe [remote] [--by etag|name-size|name|size] [--keep …] [--cache] [--trash-duplicates --yes] [--dry-run]` ·
+  `dedupe [remote] [--by etag|name-size|name|size] [--keep …] [--cache] [--trash-duplicates --yes --plan-id …] [--dry-run]` ·
   `labels [--shared/--no-shared]`
-- **Browse & inspect:** `ls [remote] [--sort name|size|date] [--reverse] [--type …] [--min-size …] [--max-size …] [--no-detail]` ·
+- **Browse & inspect:** `ls [remote] [--sort …] [--reverse] [--type …] [--min-size …] [--max-size …] [--cache] [--limit N] [--cursor C]` ·
   `tree [remote] [-L N] [--type …] [--no-detail]` · `stat <remote>` · `url <remote>` ·
   `cat <remote>` *(raw bytes to stdout; rejects `--json`)* ·
-  `search <query> [--in <folder>] [--type …] [--glob] [--min-size …] [--max-size …] [--cache]` ·
-  `verify <local> <remote> [-x <glob>…]` *(read-only diff; exit `4` on mismatch)*
+  `search <query> [--in <folder>] [--type …] [--glob] [--min-size …] [--max-size …] [--cache] [--limit N] [--cursor C]` ·
+  `verify <local> <remote> [--verify-content] [-x <glob>…]` *(metadata default, SHA-256 with `--verify-content`; exit `4` on diff)*
 - **Transfers & mutations:** `upload <local…> [--to <remote>] [-r] [--dry-run] [-x <glob>…] [-j 1..8] [--bwlimit 10M]` ·
   `download <remote…> [--to <local>] [-r] [--resume] [--dry-run] [-x <glob>…] [-j 1..8] [--bwlimit 10M]` ·
-  `mkdir <remote> [-p]` · `mv <src> <dst>` · `cp <src> <dst> [-r]` · `rm <remote> [--permanent]`
-- **Sync:** `sync <local> <remote> [--up|--down|--two-way] [--dry-run] [--delete] [--prefer-local|--prefer-remote] [-x <glob>…] [--ignore-file …|--no-ignore-file] [--min-size …] [--max-size …] [-j 1..8] [--bwlimit 10M] [--watch --interval 60 --max-runs N] [--status|--reset-baseline]`
-- **Index, TUI, WebDAV & MCP:** `index refresh [remote] | status | clear | search | du | dedupe` ·
-  `tui [remote] [--cache] [--read-only] [--sort size|name|date] [--snapshot]` ·
-  `serve webdav [--host 127.0.0.1] [--port 8080] [--read-only] [--auth-user …] [--bwlimit …]` ·
-  `mcp [--allow-write] [--allow-delete] [--list-tools]`
-- **Share, trash & config:** `share create <remote> [-d <desc>] [--expires …] | list [-t media|folder] | revoke <id>` ·
-  `trash ls [-t …] | restore <id> | empty --yes` ·
+  `mkdir <remote> [-p]` · `mv <src> <dst> [--copy-and-trash]` · `cp <src> <dst> [-r]` · `rm <remote> [--permanent --yes]`
+- **Sync & durable jobs:** `sync <local> <remote> [--up|--down|--two-way] [--dry-run] [--save-plan|--apply-plan <id>] [--delete] [--max-deletes N --confirm-deletes <plan_id>] [--verify-content] [--watch --interval 60 --max-runs N --max-history 50 --events]` ·
+  `jobs list|show|pause|cancel|retry|resolve|restore-dry-run`
+- **Index, TUI, WebDAV, Web, Daemon & MCP:** `index refresh|status|clear|search|du|dedupe|export` ·
+  `tui [remote] [--cache] [--read-only] [--snapshot] [--plain] [--width N]` ·
+  `serve webdav` · `serve web` (`/api/v1/openapi.json`) · `daemon start|status|pause|resume|stop|autostart` · `desktop --status` · `mcp`
+- **Share, trash & config:** `share create <remote…> [-d <desc>] [--expires …] | list [-t media|folder] | revoke <id>` ·
+  `trash ls [-t …] [--limit N] [--cursor C] | restore <id…> [-t …] | empty --yes` ·
   `config get [key] | set <key> <val> | unset <key> | profiles`
 
 Multi-source `upload`/`download` require `--to`. Conflict flags: `--force` / `--skip` / `--rename`.
+CLI parser/usage errors normalize to exit `1` (JSON envelope on stdout under `--json`); exit `2` is
+strictly reserved for `AuthError`.
 
-## 8. Gotchas
+## 8. Identity, precedence, ambiguity & gotchas
+
+- **Identity & resolution contract (replaces any assumption that IDs are always resolvable):**
+  - **Format & precedence:** remote arguments accept either a POSIX path (`/Folder/name.ext`) or a
+    bare numeric media ID (`1234567890`, without `/`). Inside a folder, an exact `item.id` match
+    takes precedence over display `name`. A bare numeric ID falls back to batched
+    `POST /media/<type>?action=get` across `file`, `picture`, `video`, `audio` — **not** folders
+    (use a path for folders).
+  - **Ambiguity (`ConflictError`, exit `4`):** if two or more items (or sibling folders) share the
+    exact same name in one folder, resolution refuses to guess and raises `ConflictError` with
+    `error.detail.candidates[]` (`id`, `name`, `mediatype`, `size`, `date`). Disambiguate by passing
+    the chosen numeric `id`.
+  - **Trash ID ambiguity:** if the same numeric ID exists in trash as both a folder and a media item,
+    `trash restore <id>` raises `ConflictError` (exit `4`) unless `--type folder|file|picture|video|audio`
+    is passed.
+  - **Missing / unauthorized IDs:** an unknown or cross-account ID returns `NotFoundError` (exit `3`)
+    or `AuthError` (exit `2`); IDs are only resolvable within the active authenticated account/origin.
 - **`ls` names:** `ls`/`tree` resolve file names by default (a batch detail call). For maximum
   speed on huge folders where you only need ids, pass **`--no-detail`** (files then list by `id`).
 - **Pre-flight health check:** run `o2cloud doctor --json` before long unattended pipelines to verify
   that both `JSESSIONID` and `validationKey` are present and the session is still active.
 - **Avoid shell-history leaks:** prefer `O2CLOUD_COOKIE` / `O2CLOUD_TOKEN` env vars, or pipe into
-  `o2cloud login --import-cookie - --verify`.
-- **Safe previews:** use `--dry-run` on `upload`, `download`, and `sync`, and `o2cloud verify` to
-  confirm backups without mutating anything.
-- **Eventual consistency:** after `upload`, a file may take a few seconds to appear in `ls`. Poll.
-- **Operate by id when unsure:** `download`/`rm`/`stat`/`mv`/`cp`/`url`/`cat` accept a remote path
-  **or** bare numeric item `id`; ids are unambiguous and always resolvable.
-- **`search`:** confirmed client-side filter (O2 Cloud has no server search endpoint); combine
-  `--in <folder>` and `--type <mediatype>` to minimize detail API calls on large accounts.
+  `o2cloud login --import-cookie - --verify` (validated before persisting).
+- **Safe previews:** use `--dry-run` / `--save-plan` on `sync`, `--dry-run` on `upload`/`download`,
+  and `o2cloud verify --verify-content` when byte-level proof is needed.
+- **Upload validation:** after `upload`, inspect `validation_state` (`validated`,
+  `validation_pending`, `rejected`, `unknown`); eventual consistency can delay listing visibility.
+- **`search`:** client-side filter live, or SQL-pushed via `--cache` (`o2cloud index refresh`).

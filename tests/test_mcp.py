@@ -330,9 +330,10 @@ def test_mcp_all_read_write_delete_and_offline_index_tools(tmp_path: Path) -> No
 
     # Write & delete tools
     assert (
-        srv.call_tool("o2cloud_upload", {"sources": [str(local_file)], "to": "/", "dry_run": True})[
-            "isError"
-        ]
+        srv.call_tool(
+            "o2cloud_upload",
+            {"sources": [str(local_file)], "to": "/", "dry_run": True, "policy": "force"},
+        )["isError"]
         is False
     )
     dl_dir = tmp_path / "dl"

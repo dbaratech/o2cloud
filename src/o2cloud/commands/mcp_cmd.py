@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import typer
 
 from ..mcp_server import McpServer
@@ -22,6 +24,11 @@ def mcp(
         "--allow-delete",
         help="Enable destructive tools (rm, share revoke, trash empty).",
     ),
+    allow_local_root: list[Path] | None = typer.Option(
+        None,
+        "--allow-local-root",
+        help="Restrict local file tools (upload/download/verify) to these dirs (repeatable).",
+    ),
     list_tools: bool = typer.Option(
         False,
         "--list-tools",
@@ -39,6 +46,7 @@ def mcp(
         profile=state.profile,
         allow_write=allow_write,
         allow_delete=allow_delete,
+        allowed_local_roots=allow_local_root,
     )
     if list_tools:
         tools = server.enabled_tools()

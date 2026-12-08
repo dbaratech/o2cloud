@@ -68,9 +68,27 @@ def test_first_run_new_remote_downloads() -> None:
     assert _ops(plan) == {"a.txt": "download"}
 
 
-def test_first_run_identical_size_coalesces_to_noop() -> None:
+def test_first_run_size_only_is_conflict_and_verified_content_coalesces() -> None:
+    # P0-02: matching byte size alone MUST NOT silently coalesce on first sync.
     plan = diff({}, {"a.txt": "10:99"}, {"a.txt": "size:10"}, direction=SyncDirection.TWO_WAY)
-    assert _ops(plan) == {"a.txt": "noop"}
+    assert _ops(plan) == {"a.txt": "conflict"}
+
+    # Proven content equivalence (matching sha256 or verified content_equal) coalesces to noop.
+    plan_hash = diff(
+        {},
+        {"a.txt": "sha256:abc"},
+        {"a.txt": "sha256:abc"},
+        direction=SyncDirection.TWO_WAY,
+    )
+    assert _ops(plan_hash) == {"a.txt": "noop"}
+    plan_verified = diff(
+        {},
+        {"a.txt": "10:99"},
+        {"a.txt": "size:10"},
+        direction=SyncDirection.TWO_WAY,
+        content_equal={"a.txt"},
+    )
+    assert _ops(plan_verified) == {"a.txt": "noop"}
 
 
 def test_first_run_differing_is_conflict() -> None:
@@ -364,7 +382,7 @@ def test_sync_run_creates_missing_remote_subdir_on_upload(tmp_path: Path) -> Non
 
 
 @respx.mock
-def test_sync_run_coalesces_identical_file_into_manifest(tmp_path: Path) -> None:
+def test_sync_run_coalesces_only_when_content_verified(tmp_path: Path) -> None:
     local = tmp_path / "local"
     local.mkdir()
     (local / "same.txt").write_text("12345")
@@ -375,17 +393,41 @@ def test_sync_run_coalesces_identical_file_into_manifest(tmp_path: Path) -> None
     )
     respx.post(f"{SAPI}/media/file").mock(
         return_value=_ok(
-            {"files": [{"id": "s1", "name": "same.txt", "size": 5, "mediatype": "file"}]}
+            {
+                "files": [
+                    {
+                        "id": "s1",
+                        "name": "same.txt",
+                        "size": 5,
+                        "mediatype": "file",
+                        "url": "/sapi/download/file?action=get&k=same1",
+                    }
+                ]
+            }
         )
+    )
+    respx.get("https://cloud.o2online.es/sapi/download/file?action=get&k=same1").mock(
+        return_value=httpx.Response(200, content=b"12345")
     )
 
     svc = _service()
-    plan = SyncEngine(svc, profile="default").run(local, "/", direction=SyncDirection.TWO_WAY)
+    # Without --verify-content: indeterminate conflict, baseline NOT consolidated.
+    plan_conflict = SyncEngine(svc, profile="default").run(
+        local, "/", direction=SyncDirection.TWO_WAY
+    )
+    assert _ops(plan_conflict) == {"same.txt": "conflict"}
+    assert "same.txt" not in load_manifest(manifest_path(local, "/", profile="default")).entries
+
+    # With --verify-content and identical bytes: coalesces and stores SHA-256 in baseline.
+    plan = SyncEngine(svc, profile="default").run(
+        local, "/", direction=SyncDirection.TWO_WAY, verify_content=True
+    )
     svc.close()
 
     assert _ops(plan) == {"same.txt": "noop"}
     m = load_manifest(manifest_path(local, "/", profile="default"))
     assert m.entries["same.txt"].remote_id == "s1"
+    assert m.entries["same.txt"].content_sha256 is not None
 
 
 def test_is_excluded_patterns_and_ignore_file(tmp_path: Path) -> None:

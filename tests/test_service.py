@@ -539,6 +539,7 @@ def test_move_folder_renames_and_rejects_reparent_or_root() -> None:
             {"id": 8, "name": "Sub", "parentid": ROOT_ID},
         ]
     )
+    respx.get(f"{SAPI}/media").mock(return_value=_ok({"media": []}))
     save_route = respx.post(f"{SAPI}/media/folder").mock(
         return_value=_ok({"folder": {"id": 7, "name": "NewName"}, "success": "ok"})
     )

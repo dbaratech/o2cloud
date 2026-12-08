@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Product Audit Roadmap (`P0-01` – `P2-03`):**
+  - **Sync safety & integrity (`P0-01`, `P0-02`):** OS file-locked `SyncLock` acquired before
+    reading the baseline, non-destructive manifest `v1 → v2` migration with corrupt-manifest
+    quarantine backups, unmounted-volume `st_dev` halt (`--allow-volume-change` / `--create-local`),
+    destructive batch threshold (`--max-deletes` / `--confirm-deletes <plan_id>`), recoverable local
+    trash, incomplete-inventory delete blocking, `--verify-content` SHA-256 first-sync equivalence,
+    and edit-vs-delete conflict preservation across all three sync directions.
+  - **Transfer & cleanup integrity (`P0-03`, `P0-04`):** atomic `.part.meta.json` resume sidecars
+    verifying origin, `item_id`, `ETag`, `Content-Range`, and final byte length; 4 GiB upload limit
+    enforced in `--dry-run` and execution; `UploadResult.validation_state` polling; explicit
+    `verify --verify-content` (`metadata_only` vs `content_sha256`); SHA-256 content proof and live
+    metadata revalidation before `dedupe --trash-duplicates`; explicit `--yes` required on
+    `rm --permanent`.
+  - **Isolation & portable filesystem mapping (`P0-05`, `P0-06`):** origin/account-scoped keyring &
+    session verification, `0700`/`0600` state permissions, host-scoped cookies, allow-listed public
+    DTOs (`MediaItem.to_public_dict()` stripping signed URLs), SQLite index schema v2 (`branches`
+    coverage table + `v1 → v2` migration), MCP `--allow-local-root` confinement, non-loopback WebDAV
+    auth guard, and `fs_mapping.py` (NTFS/exFAT/APFS/POSIX preflight, reserved names, case/NFC-NFD
+    collision detection, symlink/reparse handling, empty directory preservation).
+  - **SDK, CLI/MCP parity, onboarding & portable TUI (`P1-03`, `P1-06`, `P1-07`, `P2-01`):**
+    public `O2CloudClient` SDK, parser exit-1 JSON normalization (reserving exit `2` for auth),
+    validate-before-persist `login`, enhanced `doctor`, bilingual `es`/`en` human i18n, strict MCP
+    `inputSchema` validation + `isError` propagation + parity tools, POSIX multibyte UTF-8 & Windows
+    ConPTY TUI decoders, non-blocking TUI worker threads, 48-col responsive render, `--plain`
+    screen-reader snapshot, and pinned multi-OS CI matrix + clean wheel/sdist smoke job.
+  - **Pagination, durable jobs, file/share/trash flows & streaming WebDAV (`P1-01`, `P1-02`, `P1-04`, `P1-05`):**
+    opaque cursor pagination (`--limit` / `--cursor`), SQL-pushed SQLite queries + 1k/10k/100k
+    benchmarks, `o2cloud jobs` durable queue + `--save-plan`/`--apply-plan` + bounded `--watch`
+    (`--max-history`, `--events`) + `index export` & `jobs restore-dry-run`, ambiguous-name
+    `ConflictError` with `candidates[]`, safe `mv --copy-and-trash`, multi-item `share create` with
+    verified expiry & partial failure recovery, paginated/batch `trash`, SAPI capability registry
+    (`capabilities.py`), and streaming WebDAV GET/Range forwarding + bounded-spool PUT + process-wide
+    `BandwidthLimiter` + RFC 4918 preconditions.
+  - **Local Web Console, Product API v1, User Daemon & Desktop/Tray (`P2-02`, `P2-03`):**
+    loopback-only WCAG 2.2 AA Web Console (`o2cloud serve web`) + versioned Product HTTP API v1 +
+    OpenAPI 3.1 (`/api/v1/openapi.json`), per-user session daemon (`o2cloud daemon`) with single-instance
+    OS lock, `0600` versioned IPC & opt-in OS autostart, and `o2cloud desktop` window & synchronized
+    tray controller.
 - `o2cloud login --import-cookie -` and `--import-token -` to read credentials from `stdin` without
   exposing them in shell history or `argv`, plus `--verify` to immediately run a read-only `whoami`
   validation.

@@ -297,6 +297,10 @@ def test_webdav_edge_cases_error_mapping_and_range_parsing(monkeypatch: object) 
         started["bwlimit"] = dav_app.bwlimit_bytes_per_sec
         return _FakeServer()
 
+    # Non-loopback bind without --allow-remote + auth MUST be refused (P0-05).
+    r_refused = runner.invoke(app, ["serve", "webdav", "--host", "0.0.0.0", "--port", "9090"])
+    assert r_refused.exit_code == 1
+
     monkeypatch.setattr(serve_cmd, "create_webdav_server", _fake_create)  # type: ignore[attr-defined]
     res = runner.invoke(
         app,
@@ -307,12 +311,17 @@ def test_webdav_edge_cases_error_mapping_and_range_parsing(monkeypatch: object) 
             "0.0.0.0",
             "--port",
             "9090",
+            "--allow-remote",
+            "--auth-user",
+            "lan",
+            "--auth-password",
+            "s3cret",
             "--bwlimit",
             "5M",
             "--read-only",
         ],
     )
-    assert res.exit_code == 0
+    assert res.exit_code == 0, res.stdout
     assert started == {
         "host": "0.0.0.0",
         "port": 9090,

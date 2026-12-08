@@ -21,28 +21,45 @@ reliably.
 > It is intended for an account owner to access **their own data**. You are responsible for complying
 > with **O2's Terms of Service** and applicable law. **Use at your own risk.**
 
-The full command set is implemented and aligned with the live O2 Cloud SAPI (browser login, `quota`,
-`account`/`whoami`, hierarchical `ls`/`tree`/`mkdir`/`mv`/`cp`/`rm`, byte-exact `upload`/`download`,
-`share` for files & folders, `trash`, and 3-way `sync`). Known limitations: after an upload a file
-may take a few seconds to appear in listings (server-side validation); `search` filters client-side
-over enriched listings (O2 SAPI has no server search endpoint); and authentication has no silent
-refresh — a human re-runs `o2cloud login` (SMS) when the session expires.
+The command set, Python SDK, MCP server, TUI, streaming WebDAV bridge, local Web Console, and
+per-user daemon/desktop controller are implemented against the observed O2 Cloud SAPI contract.
+Known limits and certification boundaries:
 
-See [`docs/roadmap.md`](docs/roadmap.md) for the live capability matrix and prioritized development
-roadmap (`P0`–`P12`).
+- **Upload validation:** `upload` polls `get-validation-status` and reports explicit
+  `validation_state` (`validated`, `validation_pending`, `rejected`, or `unknown`); files larger
+  than the observed **4 GiB** SAPI limit are rejected in both `--dry-run` and execution.
+- **Verification & deduplication:** `verify` defaults to `metadata_only` (pass `--verify-content`
+  for streaming SHA-256 byte proof); `dedupe --trash-duplicates` revalidates live metadata and
+  proves identical SHA-256 bytes before moving any candidate to trash.
+- **JSON exceptions:** `cat` (raw bytes), `tui` (interactive), `mcp` (JSON-RPC stdio),
+  `serve webdav`, and `serve web` are streaming/interactive and do not emit CLI `--json` envelopes.
+- **Auth:** login is federated OIDC + SMS OTP with no silent refresh — re-run `o2cloud login` when
+  a command exits `2`. Parser/usage errors exit `1` (exit `2` is strictly reserved for auth).
+- **WebDAV profile:** read-only mode (`--read-only`) is `read-supported`; write mode is
+  `write-experimental` until certified against each target client (Finder, Nautilus, Explorer,
+  `rclone`).
+- **Verification scope:** Automated suite (`pytest` + `respx` + real POSIX PTY + subprocess +
+  kernel sockets + installed-wheel smoke) is verified locally on **macOS ARM64** and configured on
+  GitHub Actions (`ubuntu-24.04`, `macos-14`, `windows-2022`). Native Windows 10 22H2 / Windows 11,
+  macOS Intel, live O2 SMS login, real OS keychains, and external GUI/WebDAV/screen-reader clients
+  are tracked separately as pending external certification (WSL counts as Linux).
+
+See [`docs/roadmap.md`](docs/roadmap.md) for the live capability & audit traceability matrix
+(`P0`–`P12` and `P0-01`–`P2-03`).
 
 ## Features
 
-- Full file management: `ls`, `tree`, `stat`, `du`, `dedupe`, `verify`, `cat`, `url`, `upload`, `download`, `mkdir`, `mv`, `cp`, `rm`.
-- Named listings: `ls`/`tree` resolve file names and sizes (with a `--no-detail` fast path) and support `--sort`, `--type`, and `--min-size`/`--max-size`.
-- Directory `sync` (`--up` / `--down` / `--two-way`, `--dry-run`, `--delete`, `--exclude`/`.o2cloudignore`, `--bwlimit`, `--jobs`, `--watch`).
-- Local SQLite WAL metadata index (`o2cloud index`) powering instant offline `--cache` queries on `search`, `du`, `dedupe`, `tui`, and MCP.
-- Interactive `ncdu`-style Rich TUI (`o2cloud tui`) with proportional disk-usage bars, filtering, inspector, download, signed URL, and confirmed soft-delete.
-- Zero-dependency local RFC 4918 WebDAV bridge (`o2cloud serve webdav`) for Finder, Nautilus, NAS backup tools, and `rclone` (`crypt` / `chunker`).
-- Native zero-dependency `stdio` MCP server (`o2cloud mcp`, read-only by default) plus `--json` envelopes and frozen exit codes for AI agents and scripts.
-- `share`, `trash`, `labels`, `account`, `quota`, and `doctor` commands.
-- Secrets stored only in the OS keyring or `O2CLOUD_*` environment variables — never in files (and never in `index.db`).
-- Per-profile isolation to prevent wrong-account credential reuse.
+- **Public Python SDK (`o2cloud.O2CloudClient`)** sharing the exact same validators, public DTOs, pagination, and error taxonomy as CLI and MCP.
+- **Full file management:** `ls`, `tree`, `stat`, `du`, `dedupe`, `verify`, `cat`, `url`, `upload`, `download`, `mkdir`, `mv` (including safe `--copy-and-trash` cross-parent folder workflow), `cp`, `rm` (`--permanent` requires `--yes`), `search`.
+- **Safe 3-way `sync`:** OS file lock acquired before baseline read, manifest v2 (`v1→v2` migration) with corrupt quarantine, unmounted-volume guard, incomplete-inventory delete protection, recoverable local trash, applicable plans (`--save-plan` / `--apply-plan`), and bounded-memory `--watch` (`--max-history`, `--events`).
+- **Durable jobs & restore simulation (`o2cloud jobs`):** persistent job queue (`queued | active | paused | needs_session | conflict | partial | failed | completed | cancelled`), conflict resolution, duplicate-free retry, inventory export (`o2cloud index export`), and `jobs restore-dry-run`.
+- **Paginated SQLite WAL index (`o2cloud index` + `--cache`):** SQL-pushed `list`/`search` with opaque cursors (`--limit` / `--cursor`), per-branch coverage (`complete | partial | stale | uncovered`), and reproducible 1k/10k/100k benchmarks.
+- **Portable accessible TUI (`o2cloud tui`):** POSIX multibyte UTF-8 & Windows ConPTY input adapters, non-blocking background workers, 48-column responsive layout, readable UTC dates, and `--plain` screen-reader snapshot.
+- **Streaming WebDAV (`o2cloud serve webdav`):** chunked streaming GET with Range forwarding, bounded-spool PUT (`--max-body-size`), process-wide `--bwlimit`, RFC 4918 preconditions, and explicit non-loopback `--allow-remote` + auth guard.
+- **Local Web Console & Product HTTP API v1 (`o2cloud serve web`):** loopback-only WCAG 2.2 AA console with all 6 views (Conectar, Archivos, Almacenamiento, Trabajos y conflictos, Compartidos y papelera, Preferencias y diagnóstico) and OpenAPI 3.1 (`/api/v1/openapi.json`).
+- **Per-user daemon & desktop controller (`o2cloud daemon`, `o2cloud desktop`):** single-instance OS lock, user-only (`0600`) versioned IPC, opt-in OS autostart descriptors, and synchronized menu-bar/tray + desktop recovery workflows.
+- **Hardened `stdio` MCP server (`o2cloud mcp`):** read-only by default, strict JSON Schema validation, `--allow-local-root` path confinement, `isError` batch propagation, and allow-listed DTOs (zero signed URLs leaked).
+- **Bilingual CLI UX (`es`/`en` via `O2CLOUD_LANG`)** with human errors on `stderr` and machine JSON strictly on `stdout`.
 
 ## Install
 
@@ -95,10 +112,28 @@ Requires the `browser` extra (see Install). Why not a fully silent OAuth refresh
 ### Manual cookie import (fallback, no Playwright)
 
 Log in at `cloud.o2online.es`, then in DevTools open **Network**, filter `sapi`, pick any request,
-**right-click → Copy → Copy as cURL**, and import the cookie value:
+**right-click → Copy → Copy as cURL**, and pipe the `-b` cookie value via `stdin` (validated
+before overwriting any existing keyring session when `--verify` is passed):
+
+**macOS / Linux (Bash / Zsh):**
 
 ```bash
-o2cloud login --import-cookie '<the -b "…" cookie value>'   # must contain JSESSIONID + validationKey
+pbpaste | o2cloud login --import-cookie - --verify         # macOS
+wl-paste | o2cloud login --import-cookie - --verify        # Linux (Wayland)
+xclip -o -sel clip | o2cloud login --import-cookie - --verify  # Linux (X11)
+```
+
+**Windows (PowerShell):**
+
+```powershell
+Get-Clipboard | o2cloud login --import-cookie - --verify
+```
+
+Verify installation and session health:
+
+```bash
+o2cloud doctor
+o2cloud ls / --limit 20
 ```
 
 Agents can also inject `O2CLOUD_COOKIE` and `O2CLOUD_TOKEN` directly (see
@@ -128,23 +163,26 @@ command never prompts. Global options are accepted before **or** after the comma
 | --- | --- |
 | `login` / `logout` / `whoami` / `doctor` | authenticate (`--import-cookie -` via stdin, `--verify`), clear session, show identity, run health diagnostics (`--offline`) |
 | `account` / `quota` | storage usage (`--counts` for per-type item counts) and plan details |
-| `ls [remote]` / `tree [remote]` | list a folder (`--sort`, `--reverse`, `--type`, `--min-size`/`--max-size`) / recursive listing (`--max-depth/-L`, `--type`, `--no-detail`) |
+| `ls [remote]` / `tree [remote]` | list a folder (`--sort`, `--reverse`, `--type`, `--min-size`/`--max-size`, `--cache`, `--limit`/`--cursor`) / recursive listing (`--max-depth/-L`, `--type`, `--no-detail`) |
 | `stat <remote>` / `du [remote]` / `cat <remote>` / `url <remote>` | file/folder metadata / recursive usage breakdown (`--cache`) / stream raw bytes to stdout / print signed download URL |
-| `verify <local> <remote>` / `dedupe [remote]` | read-only local ↔ remote backup verification (`--exclude/-x`; exit `4` on diff) / duplicate audit (`--by`, `--keep`, `--cache`, safe `--trash-duplicates --yes`) |
-| `upload <local...> [--to <remote>]` | upload files/dirs; `--to` required when >1 source; `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--bwlimit`, `--force/--skip/--rename` |
-| `download <remote...> [--to <local>]` | download files/dirs; `--to` required when >1 source; `--recursive/-r`, `--resume`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--bwlimit`, `--force/--skip/--rename` |
+| `verify <local> <remote>` / `dedupe [remote]` | backup verification (`metadata_only` default, `--verify-content` for SHA-256) / duplicate candidates (`--by`, `--keep`, `--cache`, SHA-256-proven `--trash-duplicates --yes`) |
+| `upload <local...> [--to <remote>]` | upload files/dirs (4 GiB limit enforced in `--dry-run` & live); `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--bwlimit`, `--force/--skip/--rename` |
+| `download <remote...> [--to <local>]` | download files/dirs with verifiable `--resume` (`.part.meta.json`); `--recursive/-r`, `--dry-run`, `--exclude/-x`, `--jobs/-j`, `--bwlimit`, `--force/--skip/--rename` |
 | `mkdir <remote>` | create a folder (`--parents/-p` for nested paths) |
-| `mv <src> <dst>` / `cp <src> <dst>` | move/rename / copy (`--recursive/-r` for folders); `--force/--skip/--rename` |
-| `rm <remote>` | delete (to trash by default; `--permanent`) |
-| `search <query>` | client-side search (`--in <folder>`, `--type`, `--glob/-g`, `--min-size`/`--max-size`, `--cache`) |
+| `mv <src> <dst>` / `cp <src> <dst>` | move/rename (`--copy-and-trash` for safe cross-parent folder move) / copy (`--recursive/-r`); `--force/--skip/--rename` |
+| `rm <remote>` | delete (to trash by default; `--permanent --yes` required for hard delete) |
+| `search <query>` | search (`--in <folder>`, `--type`, `--glob/-g`, `--min-size`/`--max-size`, `--cache`, `--limit`/`--cursor`) |
 | `labels` | list remote albums / labels (`--shared/--no-shared`) |
-| `share create/list/revoke` | share-link management (`--description/-d`, `--type media\|folder`) |
-| `trash ls/restore/empty` | trash management (`trash ls --type`) |
-| `sync <local> <remote>` | directory sync (`--up/--down/--two-way`, `--dry-run`, `--delete`, `--exclude/-x`, `.o2cloudignore`, `--min-size`/`--max-size`, `--jobs/-j`, `--bwlimit`, `--watch --interval`, `--status`, `--reset-baseline`) |
-| `index refresh/status/clear/search/du/dedupe` | per-profile SQLite WAL metadata cache for fast offline queries (`--cache`) |
-| `tui [remote]` | interactive `ncdu`-style Rich storage & file explorer (`--cache`, `--read-only`, `--sort`, `--download-dir`, `--snapshot`) |
-| `serve webdav` | local RFC 4918 WebDAV bridge (`--host 127.0.0.1`, `--port 8080`, `--read-only`, `--auth-user`/`--auth-password`, `--cache-ttl`, `--bwlimit`) for Finder / NAS / `rclone` |
-| `mcp` | native JSON-RPC 2.0 `stdio` MCP server for AI agents (read-only by default; `--allow-write`, `--allow-delete`, `--list-tools`) |
+| `share create/list/revoke` | share links (single/multi-item media sets & folders, verified `--expires`, `--description/-d`, `--type`) |
+| `trash ls/restore/empty` | paginated `trash ls [--limit/--cursor] [-t …]`, batch `trash restore <id...>`, confirmed `trash empty --yes` |
+| `sync <local> <remote>` | locked 3-way sync (`--up/--down/--two-way`, `--dry-run`, `--save-plan`/`--apply-plan`, `--delete`, `--max-deletes`/`--confirm-deletes`, `--verify-content`, `--watch --max-history --events`, `--status`, `--reset-baseline`) |
+| `jobs list/show/pause/cancel/retry/resolve/restore-dry-run` | inspect & manage durable jobs, resolve conflicts, retry unfinished items, simulate inventory restore |
+| `index refresh/status/clear/search/du/dedupe/export` | per-profile SQLite WAL metadata cache & portable non-secret inventory export |
+| `tui [remote]` | portable Rich explorer (`--cache`, `--read-only`, `--sort`, `--download-dir`, `--snapshot`, `--plain`, `--width`) |
+| `serve webdav` / `serve web` | streaming RFC 4918 WebDAV bridge (`--read-only`, `--max-body-size`, `--allow-remote`) / loopback-only local Web Console & Product API v1 (`/api/v1/openapi.json`) |
+| `daemon start/status/pause/resume/stop/autostart` | per-user background coordinator with single-instance lock, `0600` local IPC, and opt-in autostart |
+| `desktop [--status]` | desktop window & synchronized menu-bar/tray controller |
+| `mcp` | native JSON-RPC 2.0 `stdio` MCP server (read-only by default; `--allow-write`, `--allow-delete`, `--allow-local-root`, `--list-tools`) |
 | `config get/set/unset/profiles` | manage local non-secret config and profiles |
 
 ## Using it from an agent or script
@@ -204,6 +242,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full development workflow, and
 ## Documentation
 
 - [`docs/roadmap.md`](docs/roadmap.md) — implemented capability matrix and prioritized roadmap (`P0`–`P12`).
+- [`docs/auditoria-producto.md`](docs/auditoria-producto.md) — product, platform, API, CLI, MCP, and UX audit with implementation criteria (Spanish).
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — architecture and design.
 - [`docs/api-reference.md`](docs/api-reference.md) — the observed SAPI contract (confirmed vs best-effort).
 - [`docs/apk-analysis.md`](docs/apk-analysis.md) — Android app analysis and headless-feasibility verdict.

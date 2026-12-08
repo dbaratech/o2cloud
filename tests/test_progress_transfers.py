@@ -211,6 +211,20 @@ def test_cli_download_resume_json_emits_clean_envelope(tmp_path: Path) -> None:
     SecretStore("default").set("token", TOKEN)
     part = tmp_path / ".note.txt.o2cloud.part"
     part.write_bytes(b"hi ")
+    meta = tmp_path / ".note.txt.o2cloud.part.meta.json"
+    meta.write_text(
+        json.dumps(
+            {
+                "origin": "https://cloud.o2online.es",
+                "item_id": "d1",
+                "etag": "e8",
+                "dest": str(tmp_path / "note.txt"),
+                "expected_size": 8,
+                "bytes_written": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
 
     respx.get(f"{SAPI}/media/folder/root").mock(
         return_value=httpx.Response(200, json={"data": {"folders": [{"id": 1, "name": "/"}]}})

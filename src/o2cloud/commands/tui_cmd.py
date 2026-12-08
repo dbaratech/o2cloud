@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -13,7 +14,15 @@ from ..errors import O2CloudError, UsageError
 from ..index import MetadataIndex
 from ..service import ConflictPolicy, O2CloudService
 from ..state import emit_fail
-from ..tui import SortField, TuiNode, TuiState, build_tree_index, render_tui, run_tui
+from ..tui import (
+    SortField,
+    TuiNode,
+    TuiState,
+    build_tree_index,
+    render_tui,
+    render_tui_plain,
+    run_tui,
+)
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
 from ._run import build_service
 
@@ -21,7 +30,7 @@ _SORT_MAP: dict[str, SortField] = {"size": "size", "name": "name", "date": "date
 
 
 def _is_interactive_tty() -> bool:
-    return bool(sys.stdin.isatty())
+    return bool(sys.stdin.isatty() and sys.stdout.isatty())
 
 
 def tui(
@@ -47,6 +56,17 @@ def tui(
         False,
         "--snapshot",
         help="Render one non-interactive frame and exit (useful for previews/scripts).",
+    ),
+    plain: bool = typer.Option(
+        False,
+        "--plain",
+        help="Render a linear, screen-reader-friendly plain-text snapshot without ANSI chrome.",
+    ),
+    width: int | None = typer.Option(
+        None,
+        "--width",
+        min=40,
+        help="Override snapshot render width in columns (auto-detected or 100 by default).",
     ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
@@ -80,9 +100,15 @@ def tui(
         )
     )
 
+    cache_status: str | None = None
+
     def _load_tree() -> TuiNode:
+        nonlocal cache_status
         if cache:
-            entries = MetadataIndex(state.profile).list_entries(remote, recursive=True)
+            idx = MetadataIndex(state.profile)
+            cov = idx.coverage(remote)
+            cache_status = str(cov.get("state") or "") or None
+            entries = idx.list_entries(remote, recursive=True)
             return build_tree_index(remote, entries)
         svc = build_service(state)
         try:
@@ -103,10 +129,23 @@ def tui(
         source_label="cache" if cache else "live",
         sort_by=sort_field,
         reverse=sort_field in ("size", "date"),
+        profile=state.profile,
+        cache_status=cache_status,
     )
 
+    if plain:
+        sys.stdout.write(render_tui_plain(tui_state) + "\n")
+        return
+
     if snapshot or not _is_interactive_tty():
-        Console(force_terminal=False, width=100).print(render_tui(tui_state))
+        render_width = (
+            width
+            if width is not None
+            else (shutil.get_terminal_size((100, 24)).columns if sys.stdout.isatty() else 100)
+        )
+        Console(force_terminal=False, width=render_width).print(
+            render_tui(tui_state, width=render_width)
+        )
         return
 
     def _with_svc(fn: Callable[[O2CloudService], str]) -> str:

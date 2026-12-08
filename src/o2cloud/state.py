@@ -7,15 +7,18 @@ stdout, logs on stderr) and raise ``typer.Exit`` with the correct code.
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from dataclasses import dataclass, field
 from typing import Any
 
 import typer
+from pydantic import ValidationError
 
 from .config import DEFAULT_PROFILE, AppConfig, load_config
-from .errors import O2CloudError
+from .errors import O2CloudError, UsageError
 from .output import BatchItem, emit_batch, emit_error, emit_success
+from .secrets import normalize_profile
 
 
 @dataclass
@@ -31,7 +34,15 @@ class AppState:
     @property
     def config(self) -> AppConfig:
         if self._config is None:
-            self._config = load_config(self.profile)
+            try:
+                norm_profile = normalize_profile(self.profile)
+                self._config = load_config(norm_profile)
+            except O2CloudError:
+                raise
+            except (ValidationError, ValueError, OSError, sqlite3.Error) as exc:
+                raise UsageError(
+                    f"invalid configuration for profile '{self.profile}': {exc}"
+                ) from exc
         return self._config
 
 
@@ -42,8 +53,9 @@ def emit_ok(state: AppState, command: str, data: Any, *, human: str | None = Non
 
 
 def emit_fail(state: AppState, command: str, error: O2CloudError) -> None:
-    """Emit an error envelope to stdout and exit with the error's code."""
-    code = emit_error(command, error, json_mode=state.json, out=sys.stdout)
+    """Emit an error (stdout for ``--json`` contract, stderr for human mode) and exit."""
+    stream = sys.stdout if state.json else sys.stderr
+    code = emit_error(command, error, json_mode=state.json, out=stream)
     raise typer.Exit(code)
 
 

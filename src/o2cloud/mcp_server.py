@@ -16,9 +16,10 @@ Safety defaults
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Literal
@@ -27,10 +28,12 @@ from . import __version__
 from .commands.doctor_cmd import run_doctor
 from .errors import O2CloudError, UsageError
 from .index import MetadataIndex
+from .jobs import VALID_JOB_STATES, JobStore
 from .output import parse_size
 from .paths import normalize_remote
 from .secrets import SecretStore
 from .service import ConflictPolicy, O2CloudService
+from .sync import ConflictResolution, SyncDirection, SyncEngine, sync_status
 
 PermissionTier = Literal["read", "write", "delete"]
 
@@ -74,6 +77,12 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
         input_schema=_obj_schema({}),
     ),
     McpToolSpec(
+        name="o2cloud_account",
+        tier="read",
+        description="Show authenticated O2 Cloud account profile and subscription plans.",
+        input_schema=_obj_schema({}),
+    ),
+    McpToolSpec(
         name="o2cloud_quota",
         tier="read",
         description="Show O2 Cloud storage quota, free space, and optional per-type counts.",
@@ -96,6 +105,13 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
                 "type": {"type": "string", "enum": ["folder", "file", "picture", "video", "audio"]},
                 "min_size": {"type": "string", "description": "e.g. '100K', '10M'"},
                 "max_size": {"type": "string", "description": "e.g. '50M', '2GiB'"},
+                "cache": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Read listing offline from the local SQLite index.",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "cursor": {"type": "string"},
             }
         ),
     ),
@@ -153,6 +169,8 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
                     "default": False,
                     "description": "Query the local SQLite index offline instead of SAPI.",
                 },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "cursor": {"type": "string"},
             },
             required=["query"],
         ),
@@ -190,9 +208,67 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
         name="o2cloud_index_status",
         tier="read",
         description=(
-            "Inspect local SQLite WAL metadata index status (offline, never contacts SAPI)."
+            "Inspect local SQLite WAL metadata index status and branch coverage (offline)."
         ),
-        input_schema=_obj_schema({}),
+        input_schema=_obj_schema(
+            {
+                "remote": {
+                    "type": "string",
+                    "description": "Optional remote path to check coverage.",
+                },
+                "max_age_s": {"type": "integer", "minimum": 0},
+            }
+        ),
+    ),
+    McpToolSpec(
+        name="o2cloud_read_text",
+        tier="read",
+        description=(
+            "Read a bounded UTF-8 text preview of a remote file (rejects binary files; max 1 MiB)."
+        ),
+        input_schema=_obj_schema(
+            {
+                "remote": {"type": "string"},
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1048576,
+                    "default": 65536,
+                },
+            },
+            required=["remote"],
+        ),
+    ),
+    McpToolSpec(
+        name="o2cloud_sync_status",
+        tier="read",
+        description=(
+            "Inspect offline sync manifest, generation, and lock status for a local/remote pair."
+        ),
+        input_schema=_obj_schema(
+            {"local": {"type": "string"}, "remote": {"type": "string"}},
+            required=["local", "remote"],
+        ),
+    ),
+    McpToolSpec(
+        name="o2cloud_sync_plan",
+        tier="read",
+        description="Compute a read-only three-way sync dry-run plan without mutating files.",
+        input_schema=_obj_schema(
+            {
+                "local": {"type": "string"},
+                "remote": {"type": "string"},
+                "direction": {
+                    "type": "string",
+                    "enum": ["up", "down", "two-way"],
+                    "default": "two-way",
+                },
+                "delete": {"type": "boolean", "default": False},
+                "exclude": {"type": "array", "items": {"type": "string"}},
+                "verify_content": {"type": "boolean", "default": False},
+            },
+            required=["local", "remote"],
+        ),
     ),
     McpToolSpec(
         name="o2cloud_labels",
@@ -209,12 +285,16 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
     McpToolSpec(
         name="o2cloud_verify",
         tier="read",
-        description="Read-only comparison of a local file or directory against a remote path.",
+        description=(
+            "Read-only comparison of a local file or directory against a remote path "
+            "(metadata-only by default, or streaming SHA-256 with verify_content=true)."
+        ),
         input_schema=_obj_schema(
             {
                 "local": {"type": "string"},
                 "remote": {"type": "string"},
                 "exclude": {"type": "array", "items": {"type": "string"}},
+                "verify_content": {"type": "boolean", "default": False},
             },
             required=["local", "remote"],
         ),
@@ -229,13 +309,39 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
         name="o2cloud_trash_ls",
         tier="read",
         description="List trashed (soft-deleted) remote items and folders.",
-        input_schema=_obj_schema({}),
+        input_schema=_obj_schema(
+            {"type": {"type": "string", "enum": ["folder", "file", "picture", "video", "audio"]}}
+        ),
     ),
     McpToolSpec(
         name="o2cloud_doctor",
         tier="read",
         description="Run read-only diagnostics on config, credentials, browser extra, and session.",
         input_schema=_obj_schema({"online": {"type": "boolean", "default": True}}),
+    ),
+    McpToolSpec(
+        name="o2cloud_jobs_list",
+        tier="read",
+        description="List durable jobs for this profile with pagination and optional state filter.",
+        input_schema=_obj_schema(
+            {
+                "state": {"type": "string", "enum": sorted(VALID_JOB_STATES)},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50},
+                "cursor": {"type": "string"},
+            }
+        ),
+    ),
+    McpToolSpec(
+        name="o2cloud_jobs_show",
+        tier="read",
+        description="Inspect a durable job's per-item status, progress, and recent events.",
+        input_schema=_obj_schema(
+            {
+                "job_id": {"type": "string"},
+                "events": {"type": "boolean", "default": False},
+            },
+            required=["job_id"],
+        ),
     ),
     # --- write tools (require --allow-write) -------------------------------
     McpToolSpec(
@@ -251,6 +357,12 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
         ),
     ),
     McpToolSpec(
+        name="o2cloud_index_refresh",
+        tier="write",
+        description="Crawl a remote folder and update the local SQLite WAL metadata cache.",
+        input_schema=_obj_schema({"remote": {"type": "string", "default": "/"}}),
+    ),
+    McpToolSpec(
         name="o2cloud_upload",
         tier="write",
         description="Upload local file(s) or directory(s) to a remote folder.",
@@ -261,6 +373,8 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
                 "recursive": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
                 "exclude": {"type": "array", "items": {"type": "string"}},
+                "jobs": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
+                "bwlimit": {"type": "string"},
                 "policy": _POLICY_PROP,
             },
             required=["sources"],
@@ -278,6 +392,8 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
                 "resume": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
                 "exclude": {"type": "array", "items": {"type": "string"}},
+                "jobs": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
+                "bwlimit": {"type": "string"},
                 "policy": _POLICY_PROP,
             },
             required=["remotes", "to"],
@@ -404,6 +520,57 @@ def _parse_policy(raw: str | None) -> ConflictPolicy:
     return mapping[key]
 
 
+def _validate_tool_arguments(schema: dict[str, Any], arguments: dict[str, Any]) -> None:
+    """Validate MCP tool arguments strictly against *schema* before touching disk or SAPI."""
+    props: dict[str, Any] = schema.get("properties", {})
+    required: list[str] = list(schema.get("required", ()))
+
+    for req in required:
+        if req not in arguments or arguments[req] is None:
+            raise UsageError(f"missing required argument {req!r}")
+
+    if schema.get("additionalProperties") is False:
+        extra = sorted(k for k in arguments if k not in props)
+        if extra:
+            raise UsageError(f"unexpected argument(s): {', '.join(extra)}")
+
+    for key, val in arguments.items():
+        if val is None or key not in props:
+            continue
+        spec = props[key]
+        expected = spec.get("type")
+        if expected == "string" and not isinstance(val, str):
+            raise UsageError(f"argument {key!r} must be a string")
+        if expected == "boolean" and not isinstance(val, bool):
+            raise UsageError(f"argument {key!r} must be a boolean")
+        if expected == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
+            raise UsageError(f"argument {key!r} must be an integer")
+        if expected == "array":
+            if not isinstance(val, list):
+                raise UsageError(f"argument {key!r} must be an array")
+            item_type = (spec.get("items") or {}).get("type")
+            if item_type == "string" and not all(isinstance(x, str) for x in val):
+                raise UsageError(f"argument {key!r} items must be strings")
+        enum_vals = spec.get("enum")
+        if enum_vals is not None and val not in enum_vals:
+            raise UsageError(f"argument {key!r} must be one of: {', '.join(map(str, enum_vals))}")
+        if isinstance(val, int) and not isinstance(val, bool):
+            if "minimum" in spec and val < int(spec["minimum"]):
+                raise UsageError(f"argument {key!r} must be >= {spec['minimum']}")
+            if "maximum" in spec and val > int(spec["maximum"]):
+                raise UsageError(f"argument {key!r} must be <= {spec['maximum']}")
+
+
+def _tool_annotations(tool: McpToolSpec) -> dict[str, bool]:
+    return {
+        "readOnlyHint": tool.tier == "read",
+        "destructiveHint": tool.tier == "delete",
+        "idempotentHint": tool.tier == "read"
+        or tool.name in ("o2cloud_mkdir", "o2cloud_index_refresh"),
+        "openWorldHint": True,
+    }
+
+
 class McpServer:
     """In-process JSON-RPC 2.0 MCP server backed by :class:`O2CloudService`."""
 
@@ -414,18 +581,55 @@ class McpServer:
         profile: str = "default",
         allow_write: bool = False,
         allow_delete: bool = False,
+        allowed_local_roots: Sequence[Path] | None = None,
+        allow_local_read: bool | None = None,
+        allow_local_write: bool | None = None,
+        allow_share: bool | None = None,
     ) -> None:
         self._service_factory = service_factory
         self.profile = profile
         self.allow_write = allow_write
         self.allow_delete = allow_delete
+        self.allowed_local_roots: tuple[Path, ...] | None = (
+            tuple(Path(r).resolve() for r in allowed_local_roots)
+            if allowed_local_roots is not None
+            else None
+        )
+        self.allow_local_read = True if allow_local_read is None else allow_local_read
+        self.allow_local_write = allow_write if allow_local_write is None else allow_local_write
+        self.allow_share = allow_write if allow_share is None else allow_share
+        self._protocol_version: str = _SUPPORTED_PROTOCOL_VERSIONS[0]
 
-    def _is_allowed(self, tier: PermissionTier) -> bool:
+    def _is_allowed(self, tier: PermissionTier, tool_name: str = "") -> bool:
+        if (
+            tool_name in ("o2cloud_verify", "o2cloud_sync_status", "o2cloud_sync_plan")
+            and not self.allow_local_read
+        ):
+            return False
+        if tool_name == "o2cloud_upload" and not (self.allow_write and self.allow_local_read):
+            return False
+        if tool_name == "o2cloud_download" and not (self.allow_write and self.allow_local_write):
+            return False
+        if tool_name == "o2cloud_share_create" and not self.allow_share:
+            return False
         if tier == "read":
             return True
         if tier == "write":
             return self.allow_write
         return self.allow_delete
+
+    def _check_local_path_allowed(self, path: Path, *, action: str) -> None:
+        """Confine local filesystem tools to configured ``allowed_local_roots`` (P0-05)."""
+        if self.allowed_local_roots is None:
+            return
+        resolved = path.resolve()
+        for root in self.allowed_local_roots:
+            if resolved == root or resolved.is_relative_to(root):
+                return
+        raise UsageError(
+            f"permission_denied: local path {path} for '{action}' is outside allowed roots",
+            detail={"path": str(path), "action": action},
+        )
 
     def enabled_tools(self) -> list[dict[str, Any]]:
         """Return MCP-formatted tool definitions enabled for the active permission tier."""
@@ -434,9 +638,10 @@ class McpServer:
                 "name": tool.name,
                 "description": tool.description,
                 "inputSchema": tool.input_schema,
+                "annotations": _tool_annotations(tool),
             }
             for tool in ALL_TOOLS
-            if self._is_allowed(tool.tier)
+            if self._is_allowed(tool.tier, tool.name)
         ]
 
     # --- JSON-RPC dispatch ------------------------------------------------
@@ -458,6 +663,7 @@ class McpServer:
                 if isinstance(req_ver, str) and req_ver in _SUPPORTED_PROTOCOL_VERSIONS
                 else _SUPPORTED_PROTOCOL_VERSIONS[0]
             )
+            self._protocol_version = proto
             return _rpc_result(
                 msg_id,
                 {
@@ -520,7 +726,7 @@ class McpServer:
         spec = _TOOLS_BY_NAME.get(name)
         if spec is None:
             return _tool_error({"code": "not_found", "message": f"unknown tool: {name}"})
-        if not self._is_allowed(spec.tier):
+        if not self._is_allowed(spec.tier, spec.name):
             flag = "--allow-write" if spec.tier == "write" else "--allow-delete"
             return _tool_error(
                 {
@@ -533,6 +739,7 @@ class McpServer:
             )
 
         try:
+            _validate_tool_arguments(spec.input_schema, arguments)
             offline = self._try_execute_offline_tool(name, arguments)
             if offline is not None:
                 result = offline
@@ -547,17 +754,79 @@ class McpServer:
         except (KeyError, TypeError, ValueError) as exc:
             return _tool_error({"code": "usage", "message": f"invalid arguments: {exc}"})
 
-        return {
+        # Propagate batch failures/conflicts as isError=True while keeping full per-item data.
+        is_error = False
+        if name in ("o2cloud_upload", "o2cloud_download") and isinstance(result, list):
+            is_error = any(
+                isinstance(it, dict) and it.get("status") in ("failed", "conflict") for it in result
+            )
+        elif name == "o2cloud_verify" and isinstance(result, dict):
+            is_error = not bool(result.get("verified", True))
+
+        reply: dict[str, Any] = {
             "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
-            "isError": False,
+            "isError": is_error,
         }
+        if self._protocol_version >= "2025-03-26":
+            reply["structuredContent"] = result if isinstance(result, dict) else {"items": result}
+        return reply
 
     def _try_execute_offline_tool(self, name: str, args: dict[str, Any]) -> Any | None:
         if name == "o2cloud_index_status":
-            return MetadataIndex(self.profile).status()
+            idx = MetadataIndex(self.profile)
+            st = idx.status()
+            if args.get("remote") is not None:
+                st["coverage"] = idx.coverage(
+                    str(args["remote"]),
+                    max_age_s=args.get("max_age_s"),
+                )
+            return st
+        if name == "o2cloud_sync_status":
+            local_p = Path(str(args["local"]))
+            self._check_local_path_allowed(local_p, action=name)
+            return sync_status(local_p, str(args["remote"]), profile=self.profile)
+        if name == "o2cloud_jobs_list":
+            page = JobStore(self.profile).list(
+                state=args.get("state"),
+                limit=int(args.get("limit", 50)),
+                cursor=args.get("cursor"),
+            )
+            return page.to_dict(item_serializer=lambda j: j.to_dict(include_items=False))
+        if name == "o2cloud_jobs_show":
+            store = JobStore(self.profile)
+            job = store.get(str(args["job_id"]))
+            out = job.to_dict(include_items=True)
+            if args.get("events"):
+                out["events"] = store.read_events(job.job_id)
+            return out
         if not args.get("cache"):
             return None
         idx = MetadataIndex(self.profile)
+        if name == "o2cloud_ls":
+            min_b = parse_size(str(args["min_size"])) if args.get("min_size") else None
+            max_b = parse_size(str(args["max_size"])) if args.get("max_size") else None
+            if args.get("limit") is not None or args.get("cursor") is not None:
+                return idx.list_dir_page(
+                    str(args.get("remote", "/")),
+                    limit=int(args.get("limit", 100)),
+                    cursor=args.get("cursor"),
+                    sort=args.get("sort"),
+                    reverse=bool(args.get("reverse", False)),
+                    mediatype=args.get("type"),
+                    min_size=min_b,
+                    max_size=max_b,
+                ).to_dict(item_serializer=lambda i: i.to_public_dict())
+            return [
+                i.to_public_dict()
+                for i in idx.list_dir(
+                    str(args.get("remote", "/")),
+                    sort=args.get("sort"),
+                    reverse=bool(args.get("reverse", False)),
+                    mediatype=args.get("type"),
+                    min_size=min_b,
+                    max_size=max_b,
+                )
+            ]
         if name == "o2cloud_du":
             return idx.du(
                 str(args.get("remote", "/")),
@@ -566,8 +835,19 @@ class McpServer:
         if name == "o2cloud_search":
             min_b = parse_size(str(args["min_size"])) if args.get("min_size") else None
             max_b = parse_size(str(args["max_size"])) if args.get("max_size") else None
+            if args.get("limit") is not None or args.get("cursor") is not None:
+                return idx.search_page(
+                    str(args["query"]),
+                    folder=args.get("folder"),
+                    mediatype=args.get("type"),
+                    use_glob=bool(args.get("glob", False)),
+                    min_size=min_b,
+                    max_size=max_b,
+                    limit=int(args.get("limit", 100)),
+                    cursor=args.get("cursor"),
+                ).to_dict(item_serializer=lambda i: i.to_public_dict())
             return [
-                i.model_dump(mode="json")
+                i.to_public_dict()
                 for i in idx.search(
                     str(args["query"]),
                     folder=args.get("folder"),
@@ -595,7 +875,7 @@ class McpServer:
             if uri == "o2cloud://quota":
                 return svc.storage_quota().model_dump(mode="json")
             if uri == "o2cloud://root":
-                return [i.model_dump(mode="json") for i in svc.list_dir("/", detail=True)]
+                return [i.to_public_dict() for i in svc.list_dir("/", detail=True)]
             if uri == "o2cloud://labels":
                 return [lbl.model_dump(mode="json") for lbl in svc.list_labels()]
             raise KeyError(uri)
@@ -605,6 +885,16 @@ class McpServer:
     def _execute_tool(self, svc: O2CloudService, name: str, args: dict[str, Any]) -> Any:
         if name == "o2cloud_whoami":
             return svc.whoami().model_dump(mode="json", by_alias=True)
+        if name == "o2cloud_account":
+            acct = svc.account()
+            try:
+                plans = svc.plan()
+            except O2CloudError:
+                plans = []
+            return {
+                "account": acct.model_dump(mode="json", by_alias=True),
+                "plans": [p.model_dump(mode="json") for p in plans],
+            }
         if name == "o2cloud_quota":
             payload: dict[str, Any] = svc.storage_quota().model_dump(mode="json")
             if args.get("counts"):
@@ -613,8 +903,20 @@ class McpServer:
         if name == "o2cloud_ls":
             min_b = parse_size(str(args["min_size"])) if args.get("min_size") else None
             max_b = parse_size(str(args["max_size"])) if args.get("max_size") else None
+            if args.get("limit") is not None or args.get("cursor") is not None:
+                return svc.list_dir_page(
+                    str(args.get("remote", "/")),
+                    limit=int(args.get("limit", 100)),
+                    cursor=args.get("cursor"),
+                    detail=bool(args.get("detail", True)),
+                    sort=args.get("sort"),
+                    reverse=bool(args.get("reverse", False)),
+                    mediatype=args.get("type"),
+                    min_size=min_b,
+                    max_size=max_b,
+                ).to_dict(item_serializer=lambda i: i.to_public_dict())
             return [
-                i.model_dump(mode="json")
+                i.to_public_dict()
                 for i in svc.list_dir(
                     str(args.get("remote", "/")),
                     detail=bool(args.get("detail", True)),
@@ -627,7 +929,7 @@ class McpServer:
             ]
         if name == "o2cloud_tree":
             return [
-                i.model_dump(mode="json")
+                i.to_public_dict()
                 for i in svc.tree(
                     str(args.get("remote", "/")),
                     detail=bool(args.get("detail", True)),
@@ -636,7 +938,7 @@ class McpServer:
                 )
             ]
         if name == "o2cloud_stat":
-            return svc.stat(str(args["remote"])).model_dump(mode="json")
+            return svc.stat(str(args["remote"])).to_public_dict()
         if name == "o2cloud_du":
             return svc.du(
                 str(args.get("remote", "/")),
@@ -645,8 +947,19 @@ class McpServer:
         if name == "o2cloud_search":
             min_b = parse_size(str(args["min_size"])) if args.get("min_size") else None
             max_b = parse_size(str(args["max_size"])) if args.get("max_size") else None
+            if args.get("limit") is not None or args.get("cursor") is not None:
+                return svc.search_page(
+                    str(args["query"]),
+                    folder=args.get("folder"),
+                    mediatype=args.get("type"),
+                    use_glob=bool(args.get("glob", False)),
+                    min_size=min_b,
+                    max_size=max_b,
+                    limit=int(args.get("limit", 100)),
+                    cursor=args.get("cursor"),
+                ).to_dict(item_serializer=lambda i: i.to_public_dict())
             return [
-                i.model_dump(mode="json")
+                i.to_public_dict()
                 for i in svc.search(
                     str(args["query"]),
                     folder=args.get("folder"),
@@ -674,16 +987,70 @@ class McpServer:
             ]
         if name == "o2cloud_url":
             return svc.download_url(str(args["remote"]))
+        if name == "o2cloud_read_text":
+            import io as _io
+
+            max_bytes = int(args.get("max_bytes", 65536))
+            remote = str(args["remote"])
+            info = svc.stat(remote)
+            if info.mediatype == "folder":
+                raise UsageError(f"{remote} is a folder, not a file")
+            dl = svc.download_url(remote)
+            buf = _io.BytesIO()
+            total = svc._client.stream_download_to(str(dl["url"]), buf)
+            raw = buf.getvalue()
+            snippet = raw[:max_bytes]
+            if b"\x00" in snippet:
+                raise UsageError(f"{remote} appears to be a binary file; use download instead")
+            return {
+                "id": dl["id"],
+                "name": dl.get("name"),
+                "size": total,
+                "returned_bytes": len(snippet),
+                "truncated": len(raw) > max_bytes,
+                "text": snippet.decode("utf-8", errors="replace"),
+            }
+        if name == "o2cloud_sync_plan":
+            local_p = Path(str(args["local"]))
+            self._check_local_path_allowed(local_p, action=name)
+            dir_map = {
+                "up": SyncDirection.UP,
+                "down": SyncDirection.DOWN,
+                "two-way": SyncDirection.TWO_WAY,
+            }
+            direction = dir_map[str(args.get("direction", "two-way"))]
+            return (
+                SyncEngine(svc, profile=self.profile)
+                .plan(
+                    local_p,
+                    str(args["remote"]),
+                    direction=direction,
+                    delete=bool(args.get("delete", False)),
+                    resolution=ConflictResolution.NONE,
+                    exclude=args.get("exclude") or (),
+                    verify_content=bool(args.get("verify_content", False)),
+                )
+                .to_dict()
+            )
         if name == "o2cloud_verify":
+            local_p = Path(str(args["local"]))
+            self._check_local_path_allowed(local_p, action=name)
             return svc.verify(
-                Path(str(args["local"])),
+                local_p,
                 str(args["remote"]),
                 exclude=args.get("exclude") or (),
+                verify_content=bool(args.get("verify_content", False)),
             )
         if name == "o2cloud_share_list":
             return [s.model_dump(mode="json") for s in svc.share.list(kind=args.get("type"))]
         if name == "o2cloud_trash_ls":
-            return [t.model_dump(mode="json") for t in svc.trash.list()]
+            entries = svc.trash.list()
+            kind_filter = args.get("type")
+            if kind_filter == "folder":
+                entries = [e for e in entries if e.kind == "folder"]
+            elif kind_filter is not None:
+                entries = [e for e in entries if e.kind != "folder" and e.mediatype == kind_filter]
+            return [t.model_dump(mode="json") for t in entries]
         if name == "o2cloud_doctor":
             items = run_doctor(
                 self.profile,
@@ -695,12 +1062,21 @@ class McpServer:
             return [it.to_dict() for it in items]
 
         # --- write tools --------------------------------------------------
+        if name == "o2cloud_index_refresh":
+            return MetadataIndex(self.profile).refresh(svc, str(args.get("remote", "/")))
         if name == "o2cloud_mkdir":
             remote = str(args["remote"])
             svc.mkdir(remote, parents=bool(args.get("parents", False)))
             return {"created": remote}
         if name == "o2cloud_upload":
             sources = [Path(str(p)) for p in args["sources"]]
+            for src in sources:
+                self._check_local_path_allowed(src, action=name)
+            if args.get("bwlimit"):
+                bw_b = parse_size(str(args["bwlimit"]))
+                if bw_b <= 0:
+                    raise UsageError("bwlimit must be > 0")
+                svc.set_bandwidth_limit(bw_b)
             items = svc.upload(
                 sources,
                 str(args.get("to", "/")),
@@ -708,18 +1084,27 @@ class McpServer:
                 recursive=bool(args.get("recursive", False)),
                 dry_run=bool(args.get("dry_run", False)),
                 exclude=args.get("exclude") or (),
+                jobs=int(args.get("jobs", 1)),
             )
             return [it.to_dict() for it in items]
         if name == "o2cloud_download":
             remotes = [str(r) for r in args["remotes"]]
+            dest_p = Path(str(args["to"]))
+            self._check_local_path_allowed(dest_p, action=name)
+            if args.get("bwlimit"):
+                bw_b = parse_size(str(args["bwlimit"]))
+                if bw_b <= 0:
+                    raise UsageError("bwlimit must be > 0")
+                svc.set_bandwidth_limit(bw_b)
             items = svc.download(
                 remotes,
-                Path(str(args["to"])),
+                dest_p,
                 policy=_parse_policy(args.get("policy")),
                 recursive=bool(args.get("recursive", False)),
                 resume=bool(args.get("resume", False)),
                 dry_run=bool(args.get("dry_run", False)),
                 exclude=args.get("exclude") or (),
+                jobs=int(args.get("jobs", 1)),
             )
             return [it.to_dict() for it in items]
         if name == "o2cloud_mv":
@@ -788,6 +1173,12 @@ class McpServer:
         """Read newline-delimited JSON-RPC 2.0 requests from *inp* and write replies to *out*."""
         in_stream = inp if inp is not None else sys.stdin
         out_stream = out if out is not None else sys.stdout
+        if inp is None and out is None:
+            for s in (in_stream, out_stream):
+                reconf = getattr(s, "reconfigure", None)
+                if callable(reconf):
+                    with contextlib.suppress(OSError, ValueError):
+                        reconf(encoding="utf-8", errors="replace")
         for raw_line in in_stream:
             line = raw_line.strip()
             if not line:

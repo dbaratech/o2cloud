@@ -68,9 +68,41 @@ uv run mypy src         # static typing
 uv run pytest -q        # tests
 ```
 
+## Verification evidence categories (combined vs per-platform vs live)
+
+Following [`docs/auditoria-producto.md`](auditoria-producto.md), test results and coverage are
+tracked across four distinct layers — **combined coverage is never conflated with native-OS or live
+O2 certification**:
+
+1. **Offline unit, integration, contract, benchmark & real-OS primitives (CI & local):**
+   - HTTP SAPI mocked with `respx`; keyring mocked in-memory (`tests/conftest.py`).
+   - Real OS primitives verified in tests: cross-process `subprocess` OS file locks & `SIGKILL`
+     recovery (`test_p0_sync.py`), real CLI & UTF-8 MCP `subprocess` pipes
+     (`test_p1_contracts_onboarding.py`), real macOS/POSIX `pty.openpty()` raw multibyte UTF-8
+     input (`test_p1_tui_pty_and_pkg.py`), reproducible 1k/10k/100k SQLite pagination & `tracemalloc`
+     benchmarks (`test_p1_pagination_jobs.py`), real HTTP/1.1 streaming WebDAV socket/socketpair
+     exchanges (`test_p1_flows_webdav_stream.py`), and WCAG/OpenAPI/Unix-socket daemon IPC E2E
+     (`test_p2_web_and_desktop.py`).
+2. **Installed-package smoke (clean wheel/sdist in isolated venv):**
+   - Built via `uv build`, installed into a fresh isolated virtualenv outside the repo, and verified
+     against `o2cloud --version`, `--help`, `doctor --offline --json`, `mcp --list-tools --json`,
+     and parser exit-1 JSON envelopes (automated in `.github/workflows/ci.yml` `package-smoke` job
+     across `ubuntu-24.04`, `macos-14`, `windows-2022`).
+3. **Native OS & hardware matrix (WSL counts as Linux):**
+   - Locally verified on **macOS ARM64 (`darwin`, Python 3.11)**.
+   - Pending external certification on native **Linux (`ubuntu-24.04`)**, **Windows 11**,
+     **Windows 10 22H2** (record OS build + login/import mode), **macOS Intel**, real OS
+     keychains (Keychain / Credential Manager / Secret Service), removable drive unmount, and
+     sleep/wake autostart lifecycle.
+4. **Live O2 Cloud & external clients (opt-in manual/segregated session):**
+   - `O2CLOUD_LIVE=1 pytest -m live` against a segregated test account & disposable prefix.
+   - External WebDAV clients (Finder, Nautilus, Windows Explorer/WebClient, `rclone`), two external
+     MCP hosts, multi-browser Web Console E2E (Chromium/Edge, Firefox, Safari), and manual screen
+     reader review (VoiceOver, NVDA/Narrator, Orca).
+
 ## Coverage
 
-The suite aims for high branch coverage (currently ~90% across `src/o2cloud`) of the
-infrastructure, the output contract, the CLI surface, the service/sync layers, and the SAPI client
-(tracked in [`roadmap.md`](roadmap.md)). All SAPI resources are verified against their observed
-live and web-portal request/response shapes via `respx`.
+Run `uv run pytest --cov --cov-report=term-missing` to inspect branch/line coverage across
+`src/o2cloud`. Platform-specific branches (e.g., Windows `msvcrt` paths when running on macOS/Linux,
+native `tkinter` mainloop, live `O2CLOUD_LIVE=1` smoke) are reported separately from combined suite
+coverage.
