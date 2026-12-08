@@ -68,23 +68,27 @@ class PathResolver:
         self._folders = folders
         self._media = media
 
-    def resolve_folder(self, path: str) -> str:
-        """Resolve a folder path to its concrete SAPI folder id.
+    def resolve_folder_meta(self, path: str) -> Folder:
+        """Resolve a folder path to its full :class:`Folder` metadata.
 
         Root (``/``) resolves via ``GET /sapi/media/folder/root?action=get``; each
         segment walks direct children via ``GET /sapi/media/folder?action=list&parentid=``.
         Raises :class:`NotFoundError` if any segment is missing.
         """
-        parent_id = self._folders.root().id
+        current = self._folders.root()
         for seg in split_segments(path):
-            folder = self._find_child(seg, parent_id)
+            folder = self._find_child(seg, current.id)
             if folder is None:
                 raise NotFoundError(
                     f"no such remote folder: {seg!r}",
                     detail={"path": normalize_remote(path), "missing": seg},
                 )
-            parent_id = folder.id
-        return parent_id
+            current = folder
+        return current
+
+    def resolve_folder(self, path: str) -> str:
+        """Resolve a folder path to its concrete SAPI folder id."""
+        return self.resolve_folder_meta(path).id
 
     def _find_child(self, name: str, parent_id: str) -> Folder | None:
         for folder in self._folders.list(parent_id=parent_id):

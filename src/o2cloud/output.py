@@ -396,17 +396,109 @@ def _human_sync(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _human_stat(data: dict[str, Any]) -> str:
+    kind = str(data.get("mediatype") or "file")
+    lines = [
+        f"Name:   {data.get('name') or data.get('id') or '-'}",
+        f"ID:     {data.get('id') or '-'}",
+        f"Type:   {kind}",
+    ]
+    if kind != "folder":
+        lines.append(f"Size:   {format_bytes(data.get('size'))}")
+    if data.get("etag"):
+        lines.append(f"ETag:   {data['etag']}")
+    if data.get("folder_id"):
+        lines.append(f"Parent: {data['folder_id']}")
+    if data.get("date") is not None:
+        lines.append(f"Date:   {data['date']}")
+    return "\n".join(lines)
+
+
+def _human_whoami(data: dict[str, Any]) -> str:
+    fields = [
+        ("Account ID", data.get("userid") or data.get("account_id")),
+        ("Username", data.get("username")),
+        ("Email", data.get("email")),
+        ("MSISDN", data.get("msisdn")),
+    ]
+    lines = [f"{label}: {val}" for label, val in fields if val]
+    return "\n".join(lines) if lines else json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _human_account(data: dict[str, Any]) -> str:
+    acct = data.get("account")
+    lines: list[str] = []
+    if isinstance(acct, dict):
+        lines.append(_human_whoami(acct))
+    plans = data.get("plans")
+    if isinstance(plans, list) and plans:
+        plan_strs = [
+            f"{p.get('name') or 'plan'} ({p.get('quota')})" for p in plans if isinstance(p, dict)
+        ]
+        if plan_strs:
+            lines.append("Plans: " + ", ".join(plan_strs))
+    return "\n".join(lines) if lines else json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _human_share(data: Any) -> str:
+    if isinstance(data, list):
+        items = [x for x in data if isinstance(x, dict)]
+        if not items:
+            return "(no share links)"
+        rows = [
+            [
+                str(it.get("id", "")),
+                str(it.get("kind", "media")),
+                str(it.get("name") or it.get("item_id") or it.get("folder_id") or "-"),
+                str(it.get("url") or "-"),
+            ]
+            for it in items
+        ]
+        return _format_table(["ID", "KIND", "TARGET", "URL"], rows)
+    if isinstance(data, dict):
+        url = data.get("url")
+        sid = data.get("id")
+        kind = data.get("kind", "media")
+        if sid or url:
+            return f"shared ({kind}) id={sid or '-'}  url={url or '-'}"
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _human_trash(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "(trash is empty)"
+    rows = [
+        [
+            str(it.get("id", "")),
+            str(it.get("mediatype") or it.get("kind") or "media"),
+            str(it.get("name") or it.get("id") or ""),
+        ]
+        for it in items
+    ]
+    return _format_table(["ID", "TYPE", "NAME"], rows)
+
+
 def _human_repr(data: Any, *, command: str | None = None) -> str:
     if isinstance(data, str):
         return data
     if command in ("ls", "tree", "search") and isinstance(data, list):
         return _human_media_list([x for x in data if isinstance(x, dict)])
+    if command == "stat" and isinstance(data, dict):
+        return _human_stat(data)
+    if command == "whoami" and isinstance(data, dict):
+        return _human_whoami(data)
+    if command == "account" and isinstance(data, dict):
+        return _human_account(data)
     if command == "quota" and isinstance(data, dict):
         return _human_quota(data)
     if command == "du" and isinstance(data, dict):
         return _human_du(data)
     if command == "labels" and isinstance(data, list):
         return _human_labels([x for x in data if isinstance(x, dict)])
+    if command == "share":
+        return _human_share(data)
+    if command == "trash" and isinstance(data, list):
+        return _human_trash([x for x in data if isinstance(x, dict)])
     if command == "sync" and isinstance(data, dict):
         return _human_sync(data)
     return json.dumps(data, ensure_ascii=False, indent=2)

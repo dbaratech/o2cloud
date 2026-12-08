@@ -7,6 +7,7 @@ service call; the operations themselves run through :class:`O2CloudService`.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import typer
@@ -17,7 +18,7 @@ from ..progress import make_transfer_progress
 from ..service import ConflictPolicy, O2CloudService
 from ..state import AppState, emit_fail
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
-from ._run import run, run_batch
+from ._run import build_service, run, run_batch
 
 _FORCE = typer.Option(False, "--force", help="Overwrite an existing destination.")
 _SKIP = typer.Option(False, "--skip", help="Intentionally skip an existing destination (skipped).")
@@ -88,6 +89,12 @@ def tree(
         "-L",
         help="Maximum directory depth to recurse (1 = immediate children only).",
     ),
+    item_type: str | None = typer.Option(
+        None,
+        "--type",
+        "-t",
+        help="Filter entries by type: folder, file, picture, video, or audio.",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -99,7 +106,8 @@ def tree(
         state,
         "tree",
         lambda svc: [
-            i.model_dump(mode="json") for i in svc.tree(remote, detail=detail, max_depth=max_depth)
+            i.model_dump(mode="json")
+            for i in svc.tree(remote, detail=detail, max_depth=max_depth, mediatype=item_type)
         ],
     )
 
@@ -268,6 +276,9 @@ def cp(
     ctx: typer.Context,
     src: str = typer.Argument(..., help="Source remote path."),
     dst: str = typer.Argument(..., help="Destination remote path."),
+    recursive: bool = typer.Option(
+        False, "--recursive", "-r", help="Recursively copy a remote folder."
+    ),
     force: bool = _FORCE,
     skip: bool = _SKIP,
     rename: bool = _RENAME,
@@ -276,12 +287,12 @@ def cp(
     quiet: bool = QUIET_OPT,
     profile: str = PROFILE_OPT,
 ) -> None:
-    """Copy a remote item (server-side)."""
+    """Copy a remote file or folder (server-side)."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     policy = _conflict_policy(state, "cp", force=force, skip=skip, rename=rename)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
-        status = svc.copy(src, dst, policy=policy)
+        status = svc.copy(src, dst, policy=policy, recursive=recursive)
         return {"copied": src, "to": dst, "status": status}
 
     run(
@@ -294,6 +305,31 @@ def cp(
             else f"copied {src} → {dst}"
         ),
     )
+
+
+def cat(
+    ctx: typer.Context,
+    remote: str = typer.Argument(..., help="Remote file to stream to stdout."),
+    json: bool = JSON_OPT,
+    verbose: bool = VERBOSE_OPT,
+    quiet: bool = QUIET_OPT,
+    profile: str = PROFILE_OPT,
+) -> None:
+    """Stream raw bytes of a remote file to stdout (for shell pipelines)."""
+    state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    if state.json:
+        emit_fail(
+            state,
+            "cat",
+            UsageError("cat streams raw file bytes and cannot be combined with --json"),
+        )
+    svc = build_service(state)
+    try:
+        svc.cat(remote, sys.stdout.buffer)
+    except O2CloudError as exc:
+        emit_fail(state, "cat", exc)
+    finally:
+        svc.close()
 
 
 def rm(
@@ -381,6 +417,7 @@ def register(app: typer.Typer) -> None:
     app.command("tree")(tree)
     app.command("stat")(stat)
     app.command("du")(du)
+    app.command("cat")(cat)
     app.command("upload")(upload)
     app.command("download")(download)
     app.command("mkdir")(mkdir)
@@ -396,6 +433,7 @@ __all__ = [
     "tree",
     "stat",
     "du",
+    "cat",
     "upload",
     "download",
     "mkdir",

@@ -15,12 +15,14 @@ import typer
 from ..errors import ConflictError, NotFoundError, PartialBatchError, UsageError
 from ..progress import make_transfer_progress
 from ..service import O2CloudService
-from ..state import emit_fail
+from ..state import emit_fail, emit_ok
 from ..sync import (
     ConflictResolution,
     SyncDirection,
     SyncEngine,
     load_ignore_patterns,
+    reset_baseline,
+    sync_status,
 )
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
 from ._run import run
@@ -62,6 +64,16 @@ def sync(
         help="Do not auto-load <local>/.o2cloudignore.",
     ),
     jobs: int = typer.Option(1, "--jobs", "-j", help="Concurrent sync actions (1-8; default: 1)."),
+    status: bool = typer.Option(
+        False,
+        "--status",
+        help="Show local sync baseline status without contacting the server.",
+    ),
+    reset_baseline_flag: bool = typer.Option(
+        False,
+        "--reset-baseline",
+        help="Clear the local sync baseline manifest without deleting any files.",
+    ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
     quiet: bool = QUIET_OPT,
@@ -69,6 +81,39 @@ def sync(
 ) -> None:
     """Sync a local directory with a remote directory."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    if status and reset_baseline_flag:
+        emit_fail(
+            state,
+            "sync",
+            UsageError("--status and --reset-baseline are mutually exclusive"),
+        )
+    if status:
+        info = sync_status(local, remote, profile=state.profile)
+        human = (
+            f"manifest: {info['manifest']} "
+            f"({'initialized' if info['initialized'] else 'not initialized'})\n"
+            f"entries: {info['entries']} · tombstones: {info['tombstones']} · "
+            f"locked: {info['locked']}"
+        )
+        emit_ok(state, "sync", info, human=human)
+        return
+    if reset_baseline_flag:
+        try:
+            res = reset_baseline(local, remote, profile=state.profile)
+        except Exception as exc:
+            from ..errors import O2CloudError
+
+            if isinstance(exc, O2CloudError):
+                emit_fail(state, "sync", exc)
+                return
+            raise
+        msg = (
+            f"reset sync baseline ({res['manifest']})"
+            if res["removed"]
+            else f"no baseline manifest to reset ({res['manifest']})"
+        )
+        emit_ok(state, "sync", res, human=msg)
+        return
     modes = [name for name, on in (("up", up), ("down", down), ("two-way", two_way)) if on]
     if len(modes) > 1:
         emit_fail(state, "sync", UsageError(f"--{' and --'.join(modes)} are mutually exclusive"))

@@ -14,6 +14,7 @@ import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import IO
 
 from .api.auth import AuthApi
 from .api.client import SapiClient
@@ -316,20 +317,38 @@ class O2CloudService:
         *,
         detail: bool = True,
         max_depth: int | None = None,
+        mediatype: str | None = None,
     ) -> list[MediaItem]:
         """Recursively list a remote folder (folders expanded depth-first).
 
         Tracks visited folder ids so a backend that ignores ``parent_id`` and
         returns root folders again cannot trigger infinite recursion. When
         *max_depth* is provided (``>= 1``), stops recursing beyond that depth
-        (``1`` returns only immediate children).
+        (``1`` returns only immediate children). Optional *mediatype* filters the
+        returned entries (when ``"folder"``, skips media listings completely).
         """
         if max_depth is not None and max_depth < 1:
             raise UsageError("--max-depth must be >= 1")
+        if mediatype is not None and mediatype not in _VALID_LS_TYPES:
+            raise UsageError(
+                f"invalid --type value {mediatype!r} "
+                "(choose from: folder, file, picture, video, audio)"
+            )
         out: list[MediaItem] = []
         start_id = self.resolver.resolve_folder(remote)
         visited: set[str] = {start_id} if start_id is not None else set()
-        self._walk(remote, out, detail=detail, visited=visited, depth=1, max_depth=max_depth)
+        folders_only = mediatype == "folder"
+        self._walk(
+            remote,
+            out,
+            detail=detail,
+            visited=visited,
+            depth=1,
+            max_depth=max_depth,
+            folders_only=folders_only,
+        )
+        if mediatype is not None and not folders_only:
+            return [e for e in out if e.mediatype == mediatype]
         return out
 
     def _walk(
@@ -341,8 +360,10 @@ class O2CloudService:
         visited: set[str],
         depth: int = 1,
         max_depth: int | None = None,
+        folders_only: bool = False,
     ) -> None:
-        for entry in self.list_dir(remote, detail=detail):
+        list_type = "folder" if folders_only else None
+        for entry in self.list_dir(remote, detail=detail, mediatype=list_type):
             entry.path = remote_join(remote, entry.name or entry.id)
             if entry.mediatype == "folder":
                 if entry.id in visited:
@@ -362,6 +383,7 @@ class O2CloudService:
                         visited=visited,
                         depth=depth + 1,
                         max_depth=max_depth,
+                        folders_only=folders_only,
                     )
             else:
                 out.append(entry)
@@ -373,12 +395,18 @@ class O2CloudService:
             root = self.folders.root()
             return MediaItem(id=root.id, name="/", mediatype="folder", date=root.date)
         try:
-            folder_id = self.resolver.resolve_folder(norm)
+            folder = self.resolver.resolve_folder_meta(norm)
         except NotFoundError:
             pass
         else:
-            return MediaItem(id=folder_id, name=remote_basename(norm), mediatype="folder")
-        item = self.resolver.resolve_item(norm)
+            return MediaItem(
+                id=folder.id,
+                name=folder.name or remote_basename(norm),
+                mediatype="folder",
+                folder_id=folder.parent_id,
+                date=folder.date,
+            )
+        item = self.resolver.resolve_item(remote)
         if item.name is None or item.size is None:
             try:
                 return self.media.get(item.id, mediatype=item.mediatype or "file")
@@ -1113,7 +1141,7 @@ class O2CloudService:
             self.folders.rename(src_folder_id, target_name, parent_id=parent_id)
             return "ok"
 
-        item = self.resolver.resolve_item(src_norm)
+        item = self.resolver.resolve_item(src)
         dst_parent = remote_parent(dst_norm)
         dst_folder = self.resolver.resolve_folder(dst_parent)
         target_name = remote_basename(dst_norm)
@@ -1147,15 +1175,52 @@ class O2CloudService:
         )
         return "ok"
 
-    def copy(self, src: str, dst: str, *, policy: ConflictPolicy) -> str:
-        """Server-side copy a remote item into the destination folder.
+    def cat(self, remote: str, out: IO[bytes]) -> int:
+        """Stream raw bytes of a single remote file to binary stream *out*."""
+        norm = normalize_remote(remote)
+        if norm == "/":
+            raise UsageError("'/' is a remote folder, not a file")
+        try:
+            item = self.resolver.resolve_item(remote)
+        except NotFoundError:
+            if self._safe_folder_exists(norm):
+                raise UsageError(f"{remote} is a remote folder, not a file") from None
+            raise
+        detail = self.media.get(item.id, mediatype=item.mediatype or "file")
+        if not detail.url:
+            raise ServerError("media detail returned no download url")
+        return self._client.stream_download_to(detail.url, out)
+
+    def copy(
+        self,
+        src: str,
+        dst: str,
+        *,
+        policy: ConflictPolicy,
+        recursive: bool = False,
+    ) -> str:
+        """Server-side copy a remote file (or folder with ``recursive=True``).
 
         Uses ``POST /sapi/media/file?action=copy {data:{id, parentid, name}}``.
         Returns ``"ok"`` when copied or ``"skipped"`` under ``--skip``.
         """
         src_norm = normalize_remote(src)
-        item = self.resolver.resolve_item(src_norm)
         dst_norm = normalize_remote(dst)
+        if src_norm == "/":
+            raise UsageError("cannot copy the root folder '/'")
+
+        if recursive and self._folder_exists(src_norm):
+            return self._copy_dir(src_norm, dst_norm, policy=policy)
+
+        try:
+            item = self.resolver.resolve_item(src)
+        except NotFoundError:
+            if not recursive and self._safe_folder_exists(src_norm):
+                raise UsageError(
+                    f"{src} is a remote folder (pass --recursive / -r to copy directories)"
+                ) from None
+            raise
+
         dst_parent = remote_parent(dst_norm)
         dst_folder = self.resolver.resolve_folder(dst_parent)
         src_folder = item.folder_id or self.resolver.resolve_folder(remote_parent(src_norm))
@@ -1179,6 +1244,62 @@ class O2CloudService:
         self.media.copy(item.id, folder_id=dst_folder, name=target_name)
         return "ok"
 
+    def _copy_dir(self, src_norm: str, dst_norm: str, *, policy: ConflictPolicy) -> str:
+        """Recursively copy a remote folder tree to *dst_norm*."""
+        if dst_norm == src_norm or dst_norm.startswith(src_norm + "/"):
+            raise UsageError(f"cannot copy folder {src_norm} into itself ({dst_norm})")
+
+        target_root = dst_norm
+        if self._folder_exists(target_root):
+            if policy is ConflictPolicy.FAIL:
+                raise ConflictError(
+                    f"destination folder exists: {target_root}", detail={"dst": target_root}
+                )
+            if policy is ConflictPolicy.SKIP:
+                return "skipped"
+            if policy is ConflictPolicy.RENAME:
+                parent = remote_parent(target_root)
+                new_name = _unique_name(
+                    remote_basename(target_root),
+                    lambda cand: self._folder_exists(remote_join(parent, cand)),
+                )
+                target_root = remote_join(parent, new_name)
+
+        entries = self.tree(src_norm, detail=True)
+        root_id = self.ensure_folder(target_root)
+        folder_ids: dict[str, str] = {target_root: root_id}
+        prefix = src_norm.rstrip("/")
+
+        for entry in entries:
+            full = entry.path or remote_join(src_norm, entry.name or entry.id)
+            rel = full[len(prefix) + 1 :] if full.startswith(prefix + "/") else full.lstrip("/")
+            if not rel:
+                continue
+            target_path = remote_join(target_root, rel)
+            if entry.mediatype == "folder":
+                folder_ids[target_path] = self.ensure_folder(target_path)
+                continue
+
+            parent_dir = remote_parent(target_path)
+            if parent_dir not in folder_ids:
+                folder_ids[parent_dir] = self.ensure_folder(parent_dir)
+            target_name = entry.name or remote_basename(target_path)
+            if self._remote_exists(target_path):
+                if policy is ConflictPolicy.FAIL:
+                    raise ConflictError(
+                        f"destination exists: {target_path}", detail={"dst": target_path}
+                    )
+                if policy is ConflictPolicy.SKIP:
+                    continue
+                if policy is ConflictPolicy.RENAME:
+
+                    def _target_exists(cand: str, *, _dir: str = parent_dir) -> bool:
+                        return self._remote_exists(remote_join(_dir, cand))
+
+                    target_name = _unique_name(target_name, _target_exists)
+            self.media.copy(entry.id, folder_id=folder_ids[parent_dir], name=target_name)
+        return "ok"
+
     def remove(self, remote: str, *, permanent: bool = False) -> None:
         """Delete a remote file or folder (soft-delete to trash by default)."""
         norm = normalize_remote(remote)
@@ -1191,7 +1312,7 @@ class O2CloudService:
         if folder_id is not None:
             self.folders.delete(folder_id, permanent=permanent)
             return
-        item = self.resolver.resolve_item(norm)
+        item = self.resolver.resolve_item(remote)
         self.media.delete(item.id, permanent=permanent, mediatype=item.mediatype or "file")
 
     def search(

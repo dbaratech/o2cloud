@@ -15,6 +15,7 @@ from .commands import (
     account_cmd,
     auth_cmd,
     config_cmd,
+    doctor_cmd,
     files_cmd,
     labels_cmd,
     share_cmd,
@@ -96,6 +97,7 @@ share_cmd.register(app)
 trash_cmd.register(app)
 labels_cmd.register(app)
 config_cmd.register(app)
+doctor_cmd.register(app)
 
 
 if __name__ == "__main__":  # pragma: no cover

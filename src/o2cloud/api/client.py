@@ -550,6 +550,34 @@ class SapiClient:
         self._apply_session_cookies(self._client)
         return self.get_bytes(resolved)
 
+    def stream_download_to(
+        self,
+        url: str,
+        out: IO[bytes],
+        *,
+        chunk_size: int = 65536,
+    ) -> int:
+        """Stream a media item's ``url`` directly to binary stream *out* (for ``cat``)."""
+        resolved = self._resolve_download_url(url)
+        self._apply_session_cookies(self._client)
+        self._limiter.acquire()
+        _log.debug("SAPI stream cat %s", self._safe_url(resolved))
+        written = 0
+        try:
+            with self._client.stream("GET", resolved, follow_redirects=True) as response:
+                self._check_download_status(response.status_code, resolved)
+                for chunk in response.iter_bytes(chunk_size=chunk_size):
+                    if chunk:
+                        out.write(chunk)
+                        written += len(chunk)
+            out.flush()
+        except httpx.HTTPError as exc:
+            raise NetworkError(
+                f"transport error downloading {self._safe_url(resolved)}: {exc}",
+                detail={"url": self._safe_url(resolved)},
+            ) from exc
+        return written
+
     def stream_download_url(
         self,
         url: str,

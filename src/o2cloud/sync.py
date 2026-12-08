@@ -456,6 +456,54 @@ def is_excluded(rel_path: str, patterns: Sequence[str]) -> bool:
     return False
 
 
+def sync_status(
+    local_root: Path,
+    remote_root: str,
+    *,
+    profile: str = DEFAULT_PROFILE,
+) -> dict[str, object]:
+    """Inspect local baseline manifest and lock state for a sync pair (no network)."""
+    mpath = manifest_path(local_root, remote_root, profile=profile)
+    exists = mpath.exists()
+    manifest = load_manifest(mpath) if exists else Manifest()
+    lock = SyncLock(mpath)
+    lock_exists = lock.lockfile.exists()
+    lock_stale = lock._is_stale() if lock_exists else False
+    return {
+        "profile": profile,
+        "local": str(local_root),
+        "remote": remote_root,
+        "manifest": str(mpath),
+        "initialized": exists,
+        "entries": len(manifest.entries),
+        "tombstones": len(manifest.tombstones),
+        "locked": lock_exists and not lock_stale,
+        "stale_lock": lock_stale,
+    }
+
+
+def reset_baseline(
+    local_root: Path,
+    remote_root: str,
+    *,
+    profile: str = DEFAULT_PROFILE,
+) -> dict[str, object]:
+    """Delete the local sync manifest under lock without touching local or remote files."""
+    mpath = manifest_path(local_root, remote_root, profile=profile)
+    removed = False
+    with SyncLock(mpath):
+        if mpath.exists():
+            mpath.unlink()
+            removed = True
+    return {
+        "profile": profile,
+        "local": str(local_root),
+        "remote": remote_root,
+        "manifest": str(mpath),
+        "removed": removed,
+    }
+
+
 # --- engine -----------------------------------------------------------------
 class SyncEngine:
     """Three-way directory sync over the injected service."""
@@ -762,5 +810,7 @@ __all__ = [
     "remote_signature",
     "load_ignore_patterns",
     "is_excluded",
+    "sync_status",
+    "reset_baseline",
     "diff",
 ]

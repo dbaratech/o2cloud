@@ -44,11 +44,15 @@ def config_dir() -> Path:
     return base
 
 
+def state_root() -> Path:
+    """Base directory holding all per-profile state directories."""
+    override = os.environ.get("O2CLOUD_STATE_DIR")
+    return Path(override) if override else Path(user_state_dir(APP_NAME))
+
+
 def state_dir(profile: str = DEFAULT_PROFILE) -> Path:
     """Per-profile state directory (non-secret metadata, caches, sync manifests)."""
-    override = os.environ.get("O2CLOUD_STATE_DIR")
-    base = Path(override) if override else Path(user_state_dir(APP_NAME))
-    return base / profile
+    return state_root() / profile
 
 
 def config_file() -> Path:
@@ -228,16 +232,65 @@ def set_value(profile: str, key: str, raw_value: str) -> Any:
     return coerced
 
 
+def unset_value(profile: str, key: str) -> bool:
+    """Remove *key* from *profile*'s persisted TOML overrides. Returns True if removed."""
+    from .errors import UsageError
+
+    if key not in SETTABLE_KEYS:
+        raise UsageError(
+            f"unknown or read-only config key: {key!r} (settable: {', '.join(SETTABLE_KEYS)})"
+        )
+
+    data = _read_toml()
+    profiles = data.get("profiles")
+    if not isinstance(profiles, dict):
+        return False
+    section = profiles.get(profile)
+    if not isinstance(section, dict) or key not in section:
+        return False
+
+    del section[key]
+    if not section:
+        del profiles[profile]
+    else:
+        profiles[profile] = section
+
+    path = config_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_dump_toml(profiles), encoding="utf-8")
+    return True
+
+
+def list_profiles() -> list[str]:
+    """Return sorted profile names found in ``config.toml`` and the state directory."""
+    found: set[str] = {DEFAULT_PROFILE}
+    data = _read_toml()
+    profiles = data.get("profiles")
+    if isinstance(profiles, dict):
+        for name in profiles:
+            if isinstance(name, str) and name.strip():
+                found.add(name.strip())
+    root = state_root()
+    if root.is_dir():
+        for child in root.iterdir():
+            if child.is_dir() and not child.name.startswith("."):
+                found.add(child.name)
+    return sorted(found, key=lambda n: (n != DEFAULT_PROFILE, n))
+
+
 __all__ = [
     "APP_NAME",
     "DEFAULT_PROFILE",
     "SETTABLE_KEYS",
     "AppConfig",
     "config_dir",
+    "state_root",
     "state_dir",
     "config_file",
     "load_config",
     "get_value",
     "get_all",
     "set_value",
+    "unset_value",
+    "list_profiles",
 ]

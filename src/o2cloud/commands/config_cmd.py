@@ -63,6 +63,58 @@ def config_set(
         emit_fail(state, "config set", exc)
 
 
+@config_app.command("unset")
+def config_unset(
+    ctx: typer.Context,
+    key: str = typer.Argument(..., help="Config key to remove from the profile file."),
+    json: bool = JSON_OPT,
+    verbose: bool = VERBOSE_OPT,
+    quiet: bool = QUIET_OPT,
+    profile: str = PROFILE_OPT,
+) -> None:
+    """Remove a persisted override from the active profile (reverts to default/env)."""
+    state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    try:
+        removed = config_mod.unset_value(state.profile, key)
+        msg = (
+            f"unset {key} (profile: {state.profile})"
+            if removed
+            else f"{key} was not set in profile {state.profile}"
+        )
+        emit_ok(
+            state,
+            "config unset",
+            {"key": key, "removed": removed, "profile": state.profile},
+            human=msg,
+        )
+    except O2CloudError as exc:
+        emit_fail(state, "config unset", exc)
+
+
+@config_app.command("profiles")
+def config_profiles(
+    ctx: typer.Context,
+    json: bool = JSON_OPT,
+    verbose: bool = VERBOSE_OPT,
+    quiet: bool = QUIET_OPT,
+    profile: str = PROFILE_OPT,
+) -> None:
+    """List known configuration/state profiles."""
+    state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    names = config_mod.list_profiles()
+    lines = [f"{'*' if name == state.profile else ' '} {name}" for name in names]
+    emit_ok(
+        state,
+        "config profiles",
+        {
+            "profiles": names,
+            "active": state.profile,
+            "config_file": str(config_mod.config_file()),
+        },
+        human="\n".join(lines),
+    )
+
+
 def register(app: typer.Typer) -> None:
     app.add_typer(config_app, name="config")
 

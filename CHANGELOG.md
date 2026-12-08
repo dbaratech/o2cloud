@@ -28,13 +28,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bounded concurrent transfers (`--jobs` / `-j`, 1–8, default `1`) on `upload`, `download`, and
   `sync`, backed by a thread-safe cookie jar in `SapiClient`, sequential folder pre-creation, and
   serialized manifest commits.
-- Clean human-readable tables and summaries (non-`--json` mode) for `ls`, `tree`, `search`, `quota`,
-  `du`, `labels`, and `sync` (`--json` envelopes remain strictly unchanged).
+- Clean human-readable tables and summaries (non-`--json` mode) for `ls`, `tree`, `search`, `stat`,
+  `whoami`, `account`, `quota`, `du`, `labels`, `share`, `trash`, and `sync` (`--json` envelopes
+  remain strictly unchanged).
+- `o2cloud doctor` (`--online/--offline`) read-only diagnostics for config TOML, credential presence
+  and required `JSESSIONID`/`validationKey` cookie keys (zero secret leakage), session metadata,
+  optional Playwright extra, and live SAPI session health.
+- Recursive folder copy (`o2cloud cp <src> <dst> --recursive` / `-r`) with self-copy protection and
+  conflict policies, `o2cloud tree --type`, and `o2cloud cat <remote>` streaming raw file bytes to
+  stdout for shell pipelines.
+- `o2cloud config unset <key>`, `o2cloud config profiles`, and offline `o2cloud sync --status` /
+  `--reset-baseline` (lock-safe baseline inspection and reset without deleting files).
 
 ### Fixed
 
 - `SyncEngine._scan_local()` now automatically skips internal download sidecar/temp files
   (`.o2cloud-*.part`, `.*.o2cloud.part`) so interrupted sync downloads are never uploaded back.
+- Fixed bare numeric item-id resolution in `stat`, `mv`, `cp`, and `rm` (passing the raw target to
+  `PathResolver.resolve_item()` instead of a pre-normalized `/<id>` path), and enriched subfolder
+  `stat` output with real `date` and `folder_id` metadata.
 
 ### Security
 

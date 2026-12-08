@@ -8,9 +8,9 @@
 
 ## 1. Current snapshot
 
-- **Version:** `0.5.0` (`Development Status :: 3 - Alpha`; `P0`–`P3.5` released in `v0.5.0`, `P4.1`–`P4.5` complete in `[Unreleased]` toward `v0.6.0`)
+- **Version:** `0.5.0` (`Development Status :: 3 - Alpha`; `P0`–`P3.5` released in `v0.5.0`, `P4.1`–`P5.4` complete in `[Unreleased]` toward `v0.6.0`)
 - **Target:** Python 3.11+ · managed with `uv` · CI gate on Python 3.11 / 3.12 / 3.13 (`ruff check`, `ruff format --check`, `mypy src` strict, `pytest -q`)
-- **Local quality gate:** `ruff` clean · `mypy src` strict clean (37 files) · **247 unit tests passing** (+ 1 opt-in `@pytest.mark.live` read-only smoke test verified passing against live session, skipped by default) · **90% branch coverage**
+- **Local quality gate:** `ruff` clean · `mypy src` strict clean (38 files) · **260 unit tests passing** (+ 1 opt-in `@pytest.mark.live` read-only smoke test verified passing against live session, skipped by default) · **90% branch coverage**
 - **Verified live / against official web portal bundle:** browser-assisted login (`JSESSIONID` + `validationKey`), `quota`, `account`/`whoami`, hierarchical `ls`/`mkdir`/`rmdir` (`folder/root`, `folder?action=list&parentid=`, `media?action=get&folderid=&offset=`), all-4-type batch detail (`file`/`picture`/`video`/`audio`), byte-exact `upload` + `download`, folder `share` create/list/revoke, and official web-bundle payloads for `mv` (move + rename), `cp`, `rm` (soft/permanent), `trash` (`list`/`restore`/`empty`), and media-set `share`.
 - **Primary architectural constraint:** O2's IdP enforces SMS OTP (`acr_values=2`) and the mobile app's silent OAuth2 refresh secret is fetched dynamically at runtime ([`apk-analysis.md`](apk-analysis.md)). Re-authentication on session expiry remains human-in-the-loop via `o2cloud login`.
 
@@ -21,19 +21,20 @@
 | `login` (browser) | Complete | Confirmed | Mocked session/clock | Optional `[browser]` extra (Playwright); harvests httpOnly `JSESSIONID` + `validationKey` scoped to SAPI host |
 | `login --import-cookie` / `logout` / `whoami` | Complete | Confirmed | Unit + CLI | Unwraps raw cookie header or `Copy as cURL -b '...'`; `--import-token` kept for compatibility |
 | `account` / `quota` | Complete | Confirmed | Unit + CLI | `profile?action=get`, `subscription/plan?action=get`, `media?action=get-storage-space`, optional `--counts` via `media/<type>?action=count` |
-| `ls` / `tree` / `du` | Complete | Confirmed live | Unit + CLI | Real hierarchy (`folder/root` + `folder?action=list&parentid=` + `media?action=get&folderid=&offset=`), all-4-type enrichment, `ls --sort/--reverse/--type`, `tree --max-depth`, `du` rolled-up usage summary, folder-id cycle guard |
-| `stat` | Complete | Confirmed live | Unit | Resolves root/subfolders and enriches sparse media items via detail call |
+| `ls` / `tree` / `du` | Complete | Confirmed live | Unit + CLI | Real hierarchy (`folder/root` + `folder?action=list&parentid=` + `media?action=get&folderid=&offset=`), all-4-type enrichment, `ls --sort/--reverse/--type`, `tree --max-depth/--type`, `du` rolled-up usage summary, folder-id cycle guard |
+| `stat` / `cat` | Complete | Confirmed live | Unit + CLI | `stat` resolves root/subfolders (with full folder `date`/`parent_id`) + bare numeric ids + sparse enrichment; `cat` streams raw bytes to stdout (`--json` rejected cleanly) |
 | `upload` | Complete | Confirmed live | Unit + CLI | Uses `folderid`, `X-deviceid: web-…`, `Origin`/`Referer`, `acceptasynchronous=true` (>50 MiB), 4 GiB pre-flight check, `stderr` Rich progress bar, `--recursive` / `-r`, `--jobs` / `-j` concurrency, collision-safe `--rename` |
 | `download` | Complete | Confirmed live | Unit + streaming + resume + recursive + path-traversal | Folder-scoped lookup + sparse enrichment, `--recursive` / `-r` preserving hierarchy, `--jobs` / `-j`, HTTP 2xx validation, atomic streaming write, `--resume` (`HTTP Range` + `If-Range` + `.part`), `stderr` Rich progress bar, path-traversal defense |
 | `mkdir` | Complete | Confirmed live | Unit (API + Service) | `POST /media/folder?action=save` with `parentid`, unwraps `data.folder`, supports `--parents` / `-p` |
-| `mv` / `cp` / `rm` | Complete | Confirmed (live + web bundle) | Unit + CLI | `mv` moves & renames files (`save-metadata`) and renames folders (`folder?action=save`); `cp` uses `copy {id,parentid,name}`; `rm` handles files (`softdelete=true` / `media?action=delete`) & folders (`softdelete` / empty-200 `delete`) |
+| `mv` / `cp` / `rm` | Complete | Confirmed (live + web bundle) | Unit + CLI | `mv` moves & renames files (`save-metadata`) and renames folders (`folder?action=save`); `cp` copies files and folders (`--recursive/-r`, self-copy guard, conflict policies); `rm` handles files (`softdelete=true` / `media?action=delete`), folders (`softdelete` / empty-200 `delete`), and bare numeric ids |
 | `search` | Complete (client-side) | Confirmed (no server endpoint) | Unit (API + Service + CLI) | Paginated client-side filter over enriched media items with `--in <folder>`, `--type`, and `--glob` |
 | `labels` | Complete (read-only) | Confirmed live | Unit (API + CLI) | Paginated `POST /label?action=get&shared_items=true` listing albums/labels (`--shared/--no-shared`) |
-| `sync` | Complete (mocked) | Unverified live | Diff + manifest + lock + `SyncEngine.run()` + filters + CLI | 3-way diff, verified per-action manifest commits, `--exclude` / `.o2cloudignore`, auto-skip internal `.o2cloud*.part`, `--jobs` / `-j`, `delete_local` & `download` traversal guards, stale PID lock recovery, exits `4` (conflict) / `8` (failure) |
+| `sync` | Complete (mocked) | Unverified live | Diff + manifest + lock + `SyncEngine.run()` + filters + CLI | 3-way diff, verified per-action manifest commits, `--exclude` / `.o2cloudignore`, auto-skip internal `.o2cloud*.part`, `--jobs` / `-j`, offline `--status` & `--reset-baseline`, `delete_local` & `download` traversal guards, stale PID lock recovery, exits `4` (conflict) / `8` (failure) |
 | `share` (`list`/`create`/`revoke`) | Complete | Confirmed (live folders + web bundle media sets) | Unit + CLI | Supports both media sets (`media/set`) and shared folders (`link/folder`, `link`) |
 | `trash` (`ls`/`restore`/`empty`) | Complete | Confirmed (live list + web bundle restore/empty) | Unit + CLI | Cursor-paginated `POST /media/trash?action=get`, auto-dispatched media/folder `restore`, single-call `action=empty`, `--yes` guard |
-| `config` (`get`/`set`) | Complete | N/A (local) | Unit + CLI | Per-profile TOML + `O2CLOUD_*` env precedence |
-| Transport, errors, `--json`, redaction | Complete | Confirmed | High | Frozen exit codes `0..8`, stdout/stderr separation, human table formatters (non-`--json`), redaction on logs & JSON errors, thread-safe cookie jar & `request_rate_per_sec` rate limiter, redacted `--verbose` diagnostic logs |
+| `config` (`get`/`set`/`unset`/`profiles`) | Complete | N/A (local) | Unit + CLI | Per-profile TOML + `O2CLOUD_*` env precedence, `unset` override removal, profile discovery |
+| `doctor` | Complete | Confirmed (`whoami`) | Unit + CLI | Read-only diagnostics (`--online/--offline`) checking config TOML, credential presence + `JSESSIONID`/`validationKey` keys (no leaks), session metadata, optional Playwright extra, and live session |
+| Transport, errors, `--json`, redaction | Complete | Confirmed | High | Frozen exit codes `0..8`, stdout/stderr separation, human table/summary formatters across all commands (non-`--json`), redaction on logs & JSON errors, thread-safe cookie jar & `request_rate_per_sec` rate limiter, redacted `--verbose` diagnostic logs |
 
 ---
 
@@ -149,3 +150,24 @@ Bugs that cause data/manifest corruption, silent failures, or break the frozen `
   - *Files:* `src/o2cloud/api/client.py`, `src/o2cloud/service.py`, `src/o2cloud/sync.py`, `src/o2cloud/commands/files_cmd.py`, `src/o2cloud/commands/sync_cmd.py`, `src/o2cloud/output.py`, `tests/test_output.py`, `tests/test_labels_du.py`
   - Add bounded `--jobs` / `-j` (1–8, default `1`) concurrency to `upload`, `download`, and `sync` (with thread-safe cookie jar locking, sequential pre-creation of parent folders, and serialized `ManifestWriter` commits).
   - Add readable non-`--json` tables and summaries for `ls`, `tree`, `search`, `quota`, `du`, `labels`, and `sync` while keeping the `--json` contract strictly unchanged.
+
+### P5 — Diagnostics, recursive copy, streaming pipelines, profile/baseline tooling & polish
+
+- [x] **P5.1 — `o2cloud doctor` read-only health diagnostics (`--online/--offline`)**
+  - *Files:* `src/o2cloud/commands/doctor_cmd.py`, `src/o2cloud/cli.py`, `tests/test_doctor.py`
+  - Inspect config TOML validity, credential presence & required cookie keys (`JSESSIONID` + `validationKey`) with zero secret exposure, local `session.json` metadata, optional Playwright availability, and optional live read-only `whoami`.
+
+- [x] **P5.2 — `cp --recursive` (`-r`), `tree --type`, and `o2cloud cat <remote>`**
+  - *Files:* `src/o2cloud/api/client.py`, `src/o2cloud/service.py`, `src/o2cloud/commands/files_cmd.py`, `tests/test_p5.py`
+  - Add recursive server-side folder copy (`cp -r`) with self-copy rejection and conflict policies (`--force`/`--skip`/`--rename`), `--type` filtering on `tree` (skipping media listing when `--type folder`), and `cat` streaming raw file bytes to stdout (refusing `--json` cleanly).
+
+- [x] **P5.3 — Profile management (`config unset`, `config profiles`) & offline sync baseline commands (`sync --status`, `sync --reset-baseline`)**
+  - *Files:* `src/o2cloud/config.py`, `src/o2cloud/commands/config_cmd.py`, `src/o2cloud/sync.py`, `src/o2cloud/commands/sync_cmd.py`, `tests/test_p5.py`
+  - Add `config unset <key>` to remove persisted overrides, `config profiles` to list known profiles, and offline `sync --status` / `--reset-baseline` (lock-protected, never touching local or remote files).
+
+- [x] **P5.4 — Complete human formatters, folder `stat` metadata, bare-id lookup fix & coverage hardening**
+  - *Files:* `src/o2cloud/paths.py`, `src/o2cloud/service.py`, `src/o2cloud/output.py`, `tests/test_p5.py`
+  - Fix bare numeric id fallback in `stat`/`mv`/`cp`/`rm` (previously masked by pre-normalization to `/<id>`), enrich subfolder `stat` with real `date`/`folder_id`, add human formatters for `stat`, `whoami`, `account`, `share`, and `trash`, and raise coverage across `paths.py` (94%), `client.py` (93%), and `sync.py` (90%).
+
+- [ ] **P5.5 — File version history (`revisions ls|restore`) once `/sapi/media/revision` payload shapes are captured**
+  - Blocked on observing exact JSON request/response payloads for `/sapi/media/revision?action=get` and `action=restore` (endpoint names confirmed in the web bundle; payloads not yet captured).
