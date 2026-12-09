@@ -62,9 +62,17 @@ def err(live: Live, *args: str) -> dict:
 
 @pytest.fixture
 def area(live: Live, request: pytest.FixtureRequest) -> str:
-    """Subcarpeta remota propia de cada prueba (aislamiento entre pruebas)."""
-    name = request.node.name.replace("[", "_").replace("]", "").replace(" ", "_")[:60]
-    remote = live.r(name)
+    """Subcarpeta remota propia de cada prueba (aislamiento entre pruebas).
+
+    El nombre se reduce a ASCII alfanumérico: el id de pytest de los casos con acentos contiene
+    barras invertidas (`\\xf1`), que el producto interpreta como separadores de ruta.
+    """
+    import hashlib
+    import re
+
+    raw = request.node.name
+    safe = re.sub(r"[^A-Za-z0-9_]+", "_", raw)[:40].strip("_")
+    remote = live.r(f"{safe}_{hashlib.sha256(raw.encode()).hexdigest()[:6]}")
     mkdir(live, remote)
     return remote
 

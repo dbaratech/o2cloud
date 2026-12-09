@@ -357,3 +357,52 @@ def test_sin_red_no_se_cuelga(box: Sandbox, dead_net: dict):
     assert read.elapsed < 20 and write.elapsed < 20, (
         f"lectura {read.elapsed:.1f}s, escritura {write.elapsed:.1f}s"
     )
+
+
+# --------------------------------------------------------------------------- identidad
+@pytest.mark.finding("F-032")
+def test_whoami_entiende_la_forma_real_del_perfil():
+    """El servidor real devuelve la identidad anidada en `user.generic` (observado en vivo el
+    9-dic-2026; aquí con valores sintéticos). Si el modelo solo mira el primer nivel, `whoami`
+    sale vacío y `login --verify` nunca obtiene el `account_id` que activa el aislamiento por
+    cuenta (SEC-03)."""
+    from o2cloud.api.models import Account
+
+    profile = {
+        "user": {
+            "generic": {
+                "firstname": "",
+                "lastname": "",
+                "useremail": "qa@example.test",
+                "active": True,
+                "userid": "qa-user-1",
+            },
+            "phones": [],
+            "roles": [],
+        }
+    }
+    public = Account.model_validate(profile).to_public_dict()
+    assert public["userid"] == "qa-user-1", f"whoami no extrae el identificador: {public}"
+    assert public["email"] == "qa@example.test"
+    assert public["active"] is True
+
+
+# --------------------------------------------------------------------------- subida
+@pytest.mark.finding("F-033")
+def test_la_respuesta_real_de_subida_se_puede_interpretar():
+    """El servidor responde a una subida aceptada con `success` como TEXTO
+    («Media uploaded successfully») y `status: "V"` (observado en vivo el 9-dic-2026). El modelo
+    lo declara booleano y la validación revienta: el fichero queda subido, pero la CLI termina
+    con una traza, sin sobre JSON y sin devolver el `id`."""
+    from o2cloud.api.models import UploadResult
+
+    accepted = {
+        "success": "Media uploaded successfully",
+        "id": "123456789",
+        "etag": "abc",
+        "status": "V",
+        "type": "file",
+        "responsetime": 1796800000000,
+    }
+    result = UploadResult.model_validate(accepted)
+    assert result.id == "123456789" and bool(result.success) is True

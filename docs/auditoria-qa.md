@@ -2,7 +2,7 @@
 
 **Fecha:** 9 de diciembre de 2026
 **Versión probada:** `0.6.0`, commit `f90fbcf` (`main` = `origin/main`)
-**Actualización del mismo día:** `F-004` corregido en la rama `qa/bateria-y-fix-codigos-salida` (§4 y §5)
+**Actualización del mismo día:** `F-004` corregido y fusionado en `main` (`1aff7f4`); primera ejecución en vivo en §8
 **Plataforma:** macOS ARM64, Python 3.11.15
 **Batería:** [`qa/`](../qa) — pruebas de caja negra que lanzan la CLI como proceso, igual que un usuario o un agente.
 
@@ -24,11 +24,12 @@ crítico (ya corregido en rama, pendiente de fusionar) y varios altos todavía a
    (`F-027`, `F-028`): MCP muere con un JSON muy anidado o un índice corrupto; WebDAV queda
    inutilizable si la contraseña lleva acentos.
 
-**La verificación contra la nube real está pendiente**: la sesión de O2 estaba caducada durante
-toda la auditoría y renovarla exige el SMS del titular. La batería en vivo (115 pruebas) está
-escrita y lista; se ejecuta con un único comando (§3). Hasta entonces, `sync`, mover, copiar,
-borrar y restaurar siguen **sin verificación de extremo a extremo** (la propia hoja de ruta
-declara `sync` como «Complete (mocked) | Unverified live»).
+**La primera ejecución en vivo (§8) ha destapado un bloqueo mayor: el producto no consigue
+subir ningún fichero con contenido** (`F-034`), y cuando el servidor sí acepta una subida la
+CLI termina en traza (`F-033`). Como casi todas las pruebas que modifican la nube empiezan
+subiendo un fichero, `sync`, mover, copiar, borrar y restaurar siguen **sin verificación de
+extremo a extremo** (la propia hoja de ruta declara `sync` como «Complete (mocked) |
+Unverified live»).
 
 ## 2. Alcance y método
 
@@ -213,3 +214,43 @@ la descarga individual y `sync` aplican además el límite de 248 caracteres de 
 
 No se ha probado, por decisión explícita: `share create` (publicaría contenido) y
 `trash empty` (vaciaría la papelera real).
+
+## 8. Primera ejecución en vivo (9 de diciembre de 2026, 14:00–14:30)
+
+Sesión real válida, estado y configuración aislados, datos sintéticos, todo dentro de carpetas
+`/_qa_o2cloud_*` creadas y borradas por la propia batería. Al terminar no quedaba ninguna en la
+raíz y la papelera seguía vacía.
+
+| Tanda | Resultado |
+| --- | --- |
+| `test_20_live_lectura` (solo lectura, 15) | 14 pasan, 1 falla (`F-032`) |
+| `test_21_live_ficheros` (59, sin la subida de 60 MiB) | 11 pasan; 29 fallan y 18 errores, casi todos por `F-034`/`F-033`; 8 de los errores eran un defecto de la propia batería, ya corregido (el nombre de la subcarpeta de cada prueba contenía `\`) |
+| `test_22_live_sync`, `test_23_live_interfaces` | no ejecutadas: dependen de poder subir |
+
+### Hallazgos nuevos
+
+| ID | Severidad | Defecto | Evidencia |
+| --- | --- | --- | --- |
+| `F-034` | **Crítico, causa sin determinar** | Ninguna subida con contenido es aceptada | El servidor de subidas responde HTTP 200 con `MED-1048 "Multipart upload request without valid binary"`. Solo se acepta el fichero de 0 bytes. En la primera tanda entraron 4 de unas 50 subidas (70.000, 1.000, 3.000 y 3.000 bytes; el mismo contenido de 1.000 bytes falló en otras dos pruebas); después, 0 de 47 en cuatro diagnósticos que variaron nombre, tamaño (1 byte–70 KB), pausa (20 s y 15 min), conexión nueva por intento, fichero como bytes o como descriptor, `User-Agent` e identificador de dispositivo. Con la parte `file` antes que `data` el error cambia a `COM-1013`, lo que indica que el servidor sí interpreta el multipart. La cuota no es la causa (0,2 % usado). |
+| `F-033` | Alto | Una subida aceptada termina en traza | La respuesta real es `{"success": "Media uploaded successfully", "status": "V", …}`; `UploadResult.success` está declarado como booleano y la validación falla. El fichero queda subido, pero la CLI sale sin sobre JSON y sin devolver el `id`. Además `"V"` no está entre los estados que `MediaApi.upload` considera validados. |
+| `F-032` | Alto | `whoami` y `account` devuelven la identidad vacía | `GET /sapi/profile` anida los datos en `user.generic` (`userid`, `useremail`, `firstname`, `lastname`, `active`) y los teléfonos en `user.phones`; el modelo `Account` los busca en el primer nivel. Como `login --verify` no obtiene `account_id`, el aislamiento por cuenta de `SEC-03` no llega a activarse (el `session.json` real no lo contiene). |
+| `F-035` | Bajo | `share revoke` de un identificador inexistente responde éxito | Confirmado en vivo con un id que no existe. |
+
+`F-034` admite dos explicaciones que esta auditoría no puede separar: que el servidor ya no
+acepte la petición tal como la construye el producto, o que O2 restrinja las subidas de la
+sesión o la cuenta tras una ráfaga. La forma de distinguirlas es subir un fichero pequeño desde
+el portal web oficial con la misma cuenta: si allí funciona, el problema está en la petición
+del producto y hay que capturar la que hace el portal.
+
+### Hipótesis resueltas
+
+- **Descartada:** `mkdir` sobre una carpeta existente no la duplica.
+- **Descartada:** `trash restore` de un identificador inexistente devuelve `not_found`.
+- **Correcto en vivo:** `mkdir -p` anidado e idempotente, `mkdir` sin padre (`not_found`),
+  `--dry-run` de subida sin efectos, subida a carpeta inexistente, descarga de carpeta sin
+  `-r` (`usage`), borrado de lo que no existe, paginación de la raíz completa y sin duplicados,
+  `tree -L 1` equivalente a `ls`, y ausencia de URLs firmadas y de la clave de sesión en
+  listados y en `--verbose`.
+
+El resto de §7 sigue pendiente hasta resolver `F-034`.
+
