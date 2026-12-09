@@ -1,0 +1,14 @@
+# Lint de la batería QA: hereda la configuración del proyecto y añade las mismas excepciones
+# que el proyecto ya concede a tests/ (aserciones de pytest, valores sintéticos, subprocesos).
+extend = "../pyproject.toml"
+
+[lint.per-file-ignores]
+"*.py" = [
+    "S101", # aserciones de pytest
+    "S104", # pruebas que comprueban el rechazo de 0.0.0.0
+    "S105", # tokens sintéticos
+    "S106", # contraseñas sintéticas
+    "S108", # rutas temporales sintéticas
+    "S603", # la batería lanza la CLI como subproceso (argv fijo, sin shell)
+    "E501", # tablas de casos y mensajes de aserción largos; el formateador ya ordena el código
+]

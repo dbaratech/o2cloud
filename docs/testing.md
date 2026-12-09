@@ -118,6 +118,21 @@ certification**:
      MCP hosts, multi-browser Web Console E2E (Chromium/Edge, Firefox, Safari), and manual screen
      reader review (VoiceOver, NVDA/Narrator, Orca).
 
+## Black-box QA battery (`qa/`)
+
+Separate from the unit gate (`testpaths = ["tests"]`), `qa/` holds a black-box battery that runs
+the CLI as a subprocess through the declared console entry point. It has three layers selected by
+markers: `offline` (fake `HOME`, null keyring, no network), `net` (`O2CLOUD_QA_NET=1`: the real
+O2 server with synthetic, invalid credentials) and `live` (`O2CLOUD_QA_LIVE=1`: the real session;
+it only creates and deletes a disposable `/_qa_o2cloud_<date>` folder and never runs
+`share create`, `trash empty` or `logout`). Tests marked `finding("F-NNN")` document open
+defects and are expected to fail until those are fixed, which is why the battery is not part of
+the gate. See [`docs/auditoria-qa.md`](auditoria-qa.md) for commands, results and findings.
+
+```bash
+uv run pytest -c qa/pytest.ini qa -q -p no:cacheprovider
+```
+
 ## Coverage
 
 Run `uv run pytest --cov --cov-report=term-missing` to inspect branch/line coverage across

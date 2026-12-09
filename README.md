@@ -264,6 +264,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full development workflow, and
 - [`docs/roadmap.md`](docs/roadmap.md) — implemented capability matrix and prioritized roadmap (`P0`–`P12`, `P0-01`–`P2-03`, `SEC-01`–`SEC-22`).
 - [`docs/auditoria-producto.md`](docs/auditoria-producto.md) — product, platform, API, CLI, MCP, and UX audit with implementation criteria (Spanish).
 - [`docs/auditoria-seguridad.md`](docs/auditoria-seguridad.md) — security audit and full `SEC-01`–`SEC-22` remediation ledger (Spanish).
+- [`docs/auditoria-qa.md`](docs/auditoria-qa.md) — black-box product QA audit, findings `F-001`–`F-031`, and how to run the `qa/` battery (Spanish).
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — architecture and design.
 - [`docs/api-reference.md`](docs/api-reference.md) — the observed SAPI contract (confirmed vs best-effort).
 - [`docs/apk-analysis.md`](docs/apk-analysis.md) — Android app analysis and headless-feasibility verdict.
