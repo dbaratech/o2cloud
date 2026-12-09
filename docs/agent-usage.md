@@ -136,7 +136,7 @@ zero-dependency JSON-RPC 2.0 `stdio` MCP server that talks directly to `O2CloudS
 
 ## 7. Command cheatsheet (all except `cat`, `tui`, `mcp`, `serve webdav`, `serve web` accept `--json`)
 
-- **Auth & diagnostics:** `login [--import-cookie <hdr|->] [--verify]` · `logout` · `whoami` ·
+- **Auth & diagnostics:** `login [--import-cookie <hdr|->] [--verify]` · `logout [--local-only]` · `whoami` ·
   `doctor [--online|--offline]`
 - **Account & usage:** `account` · `quota [--counts]` · `du [remote] [-L N] [--cache]` ·
   `dedupe [remote] [--by etag|name-size|name|size] [--keep …] [--cache] [--trash-duplicates --yes --plan-id …] [--dry-run]` ·
@@ -190,10 +190,15 @@ strictly reserved for `AuthError`.
   `O2CLOUD_WEBDAV_PASSWORD` env vars, or pipe into `o2cloud login --import-cookie - --verify`
   (validated in memory before persisting). Passing literal secrets via `argv`
   (`--import-cookie <value>`, `--auth-password`) emits a `stderr` warning.
-- **Origin/account isolation & local-only `logout`:** credentials, `session.json`, `index.db`, and
+- **Origin/account isolation & server-side `logout`:** credentials, `session.json`, `index.db`, and
   sync manifests are isolated by `(profile, base_url, account_id)` with no silent cross-origin
-  fallback. `o2cloud logout` clears local secrets and `session.json` only — it does not revoke the
-  remote `JSESSIONID` on O2's server (see `SECURITY.md`).
+  fallback. `o2cloud logout` ends the session on O2's server and then clears local secrets and
+  `session.json`. Read `data.server_session` (`revoked` · `already_invalid` · `none` ·
+  `not_attempted` + `data.reason`); `revoked` is only reported after O2 rejects the old session.
+  If the session cannot be ended the command fails with the error's exit code (e.g. `5`) and
+  `error.detail.server_session = "not_revoked"` (or `"unconfirmed"`), with local
+  credentials already removed (`error.detail.local_cleared = true`). `--local-only` never touches
+  the network (see `SECURITY.md`).
 - **HTTPS & SSRF guardrails:** configured URLs must use `https://`, session cookies are marked
   `secure=True`, direct download URLs reject private/loopback/link-local/off-origin hosts, and
   redirects are capped at 3 hops without HTTP downgrade or cross-host `Cookie` forwarding.

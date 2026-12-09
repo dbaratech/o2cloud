@@ -469,7 +469,7 @@ No obstante, se identificaron **22 hallazgos verificados** (**2 Críticos**, **9
 - **SEC-19 (Baja — CWE-208, CWE-613):**
   - `src/o2cloud/auth/oidc.py:110`: sustituir `returned_state != expected_state` por `not hmac.compare_digest(returned_state, expected_state)`.
   - `src/o2cloud/auth/browser.py:47`: normalizar `dom = str(cookie.get("domain", "")).lstrip(".").lower()`.
-  - `src/o2cloud/api/auth.py:38–44` y `SECURITY.md`: documentar explícitamente que `logout` solo limpia credenciales locales y no invalida `JSESSIONID` en servidor (recomendar cerrar sesión en el portal web ante compromiso).
+  - `src/o2cloud/api/auth.py:38–44` y `SECURITY.md`: documentar explícitamente que `logout` solo limpia credenciales locales y no invalida `JSESSIONID` en servidor (recomendar cerrar sesión en el portal web ante compromiso). **Actualización 2026-12-09:** superado; la auditoría de QA confirmó en vivo `POST /sapi/login?action=logout` y `logout` ya cierra la sesión en el servidor antes de limpiar lo local (`--local-only` para omitirlo). Cerrar sesión en el portal web **no** cierra la sesión de `o2cloud`.
 - **SEC-20 (Baja — CWE-200):**
   - `src/o2cloud/api/models.py`: añadir métodos allow-listed `to_public_dict()` en `Account`, `TrashItem`, `ShareLink`, `Label` y `Plan` (evitando filtrar campos inesperados retenidos por `extra="allow"`) y usarlos en CLI, SDK, MCP y Web API.
 - **SEC-21 (Baja — CWE-400, CWE-20):**

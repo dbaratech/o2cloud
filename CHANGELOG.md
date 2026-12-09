@@ -68,6 +68,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `ubuntu-24.04`, `pip-audit` CI job, and `actions/attest-build-provenance` in `publish.yml`.
   - Added dedicated 31-test security regression suite (`tests/test_security_audit.py`).
 
+### Changed
+
+- **`logout` now ends the session on O2's server.** It calls `POST /sapi/login?action=logout`
+  (confirmed live: the session is rejected with HTTP 401 afterwards) before removing the local
+  keyring entries and `session.json`. Until now it only deleted local credentials and the
+  `JSESSIONID` stayed valid on O2's side for hours. The JSON result gains `server_session`
+  (`revoked` · `already_invalid` · `none` · `not_attempted`, plus `reason`); `revoked` is
+  reported only after a follow-up request confirms O2 rejects the session. Local credentials
+  are always removed; if the session cannot be ended the command exits with the error's code
+  (e.g. `5`) and `detail.server_session = "not_revoked"` (or `"unconfirmed"`). A session bound to another origin is never
+  sent (`reason: "origin_mismatch"`). New `--local-only` flag keeps the previous offline
+  behaviour. **Behaviour change for scripts:** `logout` with stored credentials now needs
+  network access unless `--local-only` is passed.
+
 ### Fixed
 
 - **Accepted uploads no longer crash:** the live upload host answers

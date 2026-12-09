@@ -100,8 +100,9 @@ httpOnly `JSESSIONID`; (2) **manual import** (`--import-cookie -` via `stdin`, o
 from a browser DevTools "Copy as cURL" (passing a literal secret on `argv` warns on `stderr`). With
 `--verify`, both browser and cookie-import flows validate credentials in memory before persisting.
 There is no silent refresh (see [`apk-analysis.md`](apk-analysis.md)) — re-run `login` on expiry.
-`logout` clears both scoped and legacy keyring entries plus `session.json` locally, but does not
-invalidate `JSESSIONID` on O2's server (see [`../SECURITY.md`](../SECURITY.md)).
+`logout` ends the session on O2's server (`AuthApi.logout` → `POST /sapi/login?action=logout`)
+and then clears both scoped and legacy keyring entries plus `session.json`; local cleanup always
+runs, and `--local-only` skips the server call (see [`../SECURITY.md`](../SECURITY.md)).
 
 ## 9. SAPI surface (observed)
 

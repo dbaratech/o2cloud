@@ -41,7 +41,10 @@ def test_auth_api_whoami_refresh_and_logout() -> None:
         acct = api.whoami()
         assert acct.account_id == "u9"
         assert acct.username == "bob"
+        revoke = respx.post(f"{SAPI}/login").mock(return_value=_ok({}))
         assert api.logout() is None
+        assert revoke.call_count == 1
+        assert revoke.calls.last.request.url.params["action"] == "logout"
         with pytest.raises(AuthError):
             api.refresh()
 

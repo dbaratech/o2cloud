@@ -37,11 +37,32 @@ We aim to acknowledge reports promptly and to coordinate a fix and disclosure ti
   `secure=True`. Direct download URLs reject private, loopback, link-local, and off-origin targets,
   and HTTP redirects are capped at 3 hops with no HTTP downgrade and no cross-host `Cookie`
   forwarding.
-- **Local-only logout:** `o2cloud logout` clears locally stored keyring secrets (origin/account-scoped
-  and legacy entries) and `session.json`, but O2 Cloud's SAPI does not expose a confirmed server-side
-  session-revocation endpoint. Therefore `logout` does **not** invalidate an active `JSESSIONID` on
-  the remote server. If you suspect credential or session compromise, immediately sign out in the O2
-  Cloud web portal and change your Mi O2 password.
+- **Server-side logout:** `o2cloud logout` first ends the session on O2's server
+  (`POST /sapi/login?action=logout`, confirmed live on 2026-12-09: the same `JSESSIONID` is
+  answered with HTTP 401 afterwards), **confirms** that O2 now rejects the session, and then
+  clears the locally stored keyring secrets (origin/account-scoped and legacy entries) and
+  `session.json`. The JSON result reports what happened in `server_session`: `revoked` (only
+  after O2 answers the old session with 401), `already_invalid` (it had expired), `none`
+  (nothing stored) or `not_attempted`.
+  - Local credentials are **always** removed, also on errors and interrupts. If the session
+    could not be ended the command exits with the error's code (e.g. `5` network, `2` if a
+    gateway refuses the logout with 403) and `detail.server_session = "not_revoked"`: the remote
+    session then stays valid until it expires. `"unconfirmed"` means O2 answered the logout
+    request but the follow-up check could not be completed.
+  - A session bound to a different origin is never sent anywhere: it is removed locally and
+    reported as `not_attempted` (`reason: "origin_mismatch"`). O2 needs both the
+    `validationKey` and the `JSESSIONID` cookie; with only one stored (e.g. after
+    `login --import-token`) nothing is sent and the result is `incomplete_credentials`.
+  - The reported outcome is decided by a follow-up request on a fresh connection, not by the
+    answer to the logout call: a gateway answering for O2 or a lost response cannot produce a
+    false `revoked` or a false failure.
+  - The credentials to end are snapshotted in memory, so a retry cannot end a session stored
+    by a concurrent `login`.
+  - `--local-only` skips the server call on purpose (`reason: "local_only"`).
+  - With `O2CLOUD_TOKEN`/`O2CLOUD_COOKIE` set, the session ended is the one in the environment.
+  - Logout ends **only that session**. Other sessions of the account (web portal, other devices)
+    stay open, and signing out in the web portal does not end an `o2cloud` session. If you
+    suspect credential compromise, also change your Mi O2 password.
 
 ## Hardened local surfaces & supply chain
 

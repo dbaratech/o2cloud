@@ -146,8 +146,8 @@ Agents can also inject `O2CLOUD_COOKIE` and `O2CLOUD_TOKEN` directly (see
 
 No credentials are ever stored in files or in this repository. Secrets live only in the OS keyring
 (scoped by profile, origin, and account) or in `O2CLOUD_*` environment variables. Note that
-`o2cloud logout` clears local credentials and `session.json` only — it cannot revoke an active
-`JSESSIONID` on O2's server (see [`SECURITY.md`](SECURITY.md)).
+`o2cloud logout` ends the session on O2's server and then removes the local credentials and
+`session.json`; `--local-only` skips the server call (see [`SECURITY.md`](SECURITY.md)).
 
 ## Usage
 
@@ -168,7 +168,7 @@ command never prompts. Global options are accepted before **or** after the comma
 
 | Command | Purpose |
 | --- | --- |
-| `login` / `logout` / `whoami` / `doctor` | authenticate (`--import-cookie -` via stdin, `--verify` validates before persisting), clear local session, show identity, run health diagnostics (`--offline`) |
+| `login` / `logout` / `whoami` / `doctor` | authenticate (`--import-cookie -` via stdin, `--verify` validates before persisting), end the session on O2's server and clear local credentials (`--local-only` to skip the server), show identity, run health diagnostics (`--offline`) |
 | `account` / `quota` | storage usage (`--counts` for per-type item counts) and plan details |
 | `ls [remote]` / `tree [remote]` | list a folder (`--sort`, `--reverse`, `--type`, `--min-size`/`--max-size`, `--cache`, `--limit`/`--cursor`) / recursive listing (`--max-depth/-L`, `--type`, `--no-detail`) |
 | `stat <remote>` / `du [remote]` / `cat <remote>` / `url <remote>` | file/folder metadata / recursive usage breakdown (`--cache`) / stream raw bytes to stdout / print signed download URL |
@@ -242,8 +242,10 @@ outcome's code; a mixed batch → any hard `failed` ⇒ 8, else any `conflict` �
   Configured endpoints must use `https://`, session cookies are marked `secure=True`, download URLs
   block private/loopback/link-local/off-origin SSRF targets, and redirects are capped at 3 hops
   without HTTP downgrade or cross-host `Cookie` forwarding.
-- **Local-only logout:** `o2cloud logout` clears scoped and legacy keyring entries plus
-  `session.json`, but does not revoke the remote `JSESSIONID` on O2's server (see
+- **Server-side logout:** `o2cloud logout` ends the session on O2's server
+  (`POST /sapi/login?action=logout`) and then clears scoped and legacy keyring entries plus
+  `session.json`. Local credentials are removed even if O2 is unreachable; in that case the
+  command exits non-zero and says the remote session is still valid (see
   [`SECURITY.md`](SECURITY.md)).
 
 ## Development

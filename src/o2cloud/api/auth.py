@@ -1,4 +1,4 @@
-"""SAPI auth resource — session validation / logout.
+"""SAPI auth resource — session validation / server-side logout.
 
 The interactive OIDC hand-off and token import live in :mod:`o2cloud.auth.oidc`;
 this module owns the SAPI-side session checks once a ``validationKey`` is stored.
@@ -36,14 +36,32 @@ class AuthApi:
         )
 
     def logout(self) -> None:
-        """Clear local session only; SAPI exposes no confirmed server-side logout endpoint.
+        """End the session on O2's server (``POST /sapi/login?action=logout``).
 
-        The stored ``validationKey`` and cookies are removed from the local keyring
-        and session metadata by the command layer, **without** invalidating the
-        servlet ``JSESSIONID`` on O2's server. If you suspect session compromise,
-        sign out in the O2 Cloud web portal and rotate your Mi O2 password.
+        Confirmed live on 2026-12-09: the call answers an empty ``data`` object and the
+        same ``JSESSIONID``/``validationKey`` pair is rejected with HTTP 401 afterwards.
+        It only ends *this* session; other sessions of the account (the web portal, other
+        devices) stay open. An already-expired session raises :class:`AuthError`.
+
+        Ending a session is safe to repeat, so transient network failures are retried.
+        Removing the local keyring entries and ``session.json`` is the command layer's job.
         """
-        return None
+        self._client.post("/login", params={"action": "logout"}, idempotent=True)
+
+    def session_is_active(self) -> bool:
+        """Whether O2 still accepts the session (``False`` only on an explicit HTTP 401).
+
+        Used to *confirm* a logout: an answer to the logout request is not proof by itself
+        (a gateway can answer 2xx/404 with a JSON body that is not an error envelope). Any
+        other failure (403, network, server error) propagates, because it proves nothing.
+        """
+        try:
+            self._client.get("/profile", params={"action": "get"})
+        except AuthError as exc:
+            if exc.detail.get("http_status") == 401:
+                return False
+            raise
+        return True
 
 
 __all__ = ["AuthApi"]

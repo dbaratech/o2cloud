@@ -422,6 +422,14 @@ class O2CloudService:
     def whoami(self) -> Account:
         return self.auth.whoami()
 
+    def end_session(self) -> None:
+        """End the current session on O2's server (does not touch local credentials)."""
+        self.auth.logout()
+
+    def session_is_active(self) -> bool:
+        """Whether O2 still accepts the current session (see :meth:`AuthApi.session_is_active`)."""
+        return self.auth.session_is_active()
+
     def media_counts(self) -> dict[str, int]:
         """Return per-mediatype item counts (confirmed live ``action=count``)."""
         counts: dict[str, int] = {}

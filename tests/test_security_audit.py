@@ -278,7 +278,7 @@ def test_sec03_origin_and_account_isolation_and_logout_cleanup(
 
     # Store both scoped and legacy entries for profile "default" tied to origin_a / acct-A.
     SecretStore("default", origin=origin_a, account_id="acct-A").store_token(
-        TOKEN, cookie=f"validationKey={TOKEN}"
+        TOKEN, cookie=f"JSESSIONID=PLACEHOLDERSESSION; validationKey={TOKEN}"
     )
     SecretStore("default").store_token("legacy-token", cookie="validationKey=legacy-token")
     save_session(SessionMetadata(profile="default", base_url=origin_a, account_id="acct-A"))
@@ -328,9 +328,16 @@ def test_sec03_origin_and_account_isolation_and_logout_cleanup(
     finally:
         svc.close()
 
-    # Logout must clear BOTH scoped and legacy keyring entries.
-    res_out = runner.invoke(app, ["logout", "--json"])
+    # Logout must end the session on its own origin and clear BOTH scoped and legacy entries.
+    with respx.mock(assert_all_called=True) as router:
+        revoke = router.post(f"{origin_a}/sapi/login").mock(
+            return_value=httpx.Response(200, json={"data": {}, "responsetime": 1})
+        )
+        router.get(f"{origin_a}/sapi/profile").mock(return_value=httpx.Response(401))
+        res_out = runner.invoke(app, ["logout", "--json"])
+        assert revoke.call_count == 1
     assert res_out.exit_code == 0, res_out.stdout
+    assert json.loads(res_out.stdout)["data"]["server_session"] == "revoked"
     assert mock_keyring == {}
 
 

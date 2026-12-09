@@ -406,3 +406,31 @@ def test_la_respuesta_real_de_subida_se_puede_interpretar():
     }
     result = UploadResult.model_validate(accepted)
     assert result.id == "123456789" and bool(result.success) is True
+
+
+# --------------------------------------------------------------------------- cierre de sesión
+def test_logout_intenta_cerrar_la_sesion_en_el_servidor(box: Sandbox, dead_net: dict):
+    """`logout` debe cerrar la sesión en O2, no solo borrar lo local. Si O2 no responde, lo
+    dice con el código de red (5) en vez de aparentar éxito, y aun así limpia este equipo."""
+    assert_ok(box.run("login", "--import-cookie", "-", "--json", stdin=FAKE_COOKIE))
+    session = box.state / "default" / "session.json"
+    assert session.is_file()
+    res = box.run("logout", "--json", env_extra=dead_net, timeout=90)
+    doc = assert_error(res, "network")
+    assert doc["error"]["detail"]["local_cleared"] is True
+    assert doc["error"]["detail"]["server_session"] == "not_revoked"
+    assert not session.exists(), "el logout fallido dejó metadatos de sesión en disco"
+    _no_secret(res.both(), "salida de logout")
+
+
+def test_logout_local_only_no_usa_la_red(box: Sandbox, dead_net: dict):
+    res = box.run("logout", "--local-only", "--json", env_extra=dead_net)
+    data = assert_ok(res)
+    assert data["server_session"] == "not_attempted" and data["reason"] == "local_only"
+    assert res.elapsed < 10, "con --local-only no debería esperar a la red"
+
+
+def test_logout_sin_sesion_no_usa_la_red(box: Sandbox, dead_net: dict):
+    proxy_only = {k: v for k, v in dead_net.items() if "PROXY" in k}
+    data = assert_ok(box.run("logout", "--json", env_extra=proxy_only))
+    assert data["server_session"] == "none" and data["session_removed"] is False

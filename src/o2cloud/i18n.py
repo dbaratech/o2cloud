@@ -21,6 +21,25 @@ _CATALOG: dict[str, dict[Lang, str]] = {
         "en": "logged out (profile: {profile})",
         "es": "sesión cerrada (perfil: {profile})",
     },
+    "logout_server_revoked": {
+        "en": "session ended on O2's server",
+        "es": "sesión cerrada también en el servidor de O2",
+    },
+    "logout_server_already_invalid": {
+        "en": "the session had already expired on O2's server",
+        "es": "la sesión ya había caducado en el servidor de O2",
+    },
+    "logout_server_none": {
+        "en": "there was no stored session",
+        "es": "no había ninguna sesión guardada",
+    },
+    "logout_server_not_attempted": {
+        "en": "local credentials removed only; the session was NOT ended on O2's server ({reason})",
+        "es": (
+            "solo se han borrado las credenciales locales; la sesión NO se ha cerrado "
+            "en el servidor de O2 ({reason})"
+        ),
+    },
     "session_expired_hint": {
         "en": (
             "Session expired — run 'o2cloud login' (or 'o2cloud login --import-cookie - --verify')."

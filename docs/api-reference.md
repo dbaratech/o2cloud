@@ -15,6 +15,7 @@
 | Auth (session) | `JSESSIONID` cookie + `validationKey` (cookie + `?validationkey=`) | Confirmed live |
 | Quota | `GET /sapi/media?action=get-storage-space&softdeleted=true` | Confirmed live |
 | Account / Profile | `GET /sapi/profile?action=get` | Confirmed live |
+| Logout (end session) | `POST /sapi/login?action=logout` → `data: {}`; session then answers 401 | Confirmed live |
 | Plan | `GET /sapi/subscription/plan?action=get` | Confirmed live |
 | Root folder | `GET /sapi/media/folder/root?action=get` → `data.folders[0]` | Confirmed live |
 | Child folders | `GET /sapi/media/folder?action=list&parentid=<id>` → `data.folders[]` | Confirmed live |
@@ -100,8 +101,10 @@ password; the SMS one-time code is mandatory.
   `validationKey`. The full cookie header is stored in the OS keyring (scoped by profile, origin,
   and account) and replayed over HTTPS with `secure=True` cookies; `validationkey` is also sent as
   the query parameter. Re-run `login` when a request returns 401 (session expiry). The
-  browser-assisted `o2cloud login` automates this capture. `o2cloud logout` clears local credentials
-  only (SAPI does not expose a confirmed server-side revocation endpoint).
+  browser-assisted `o2cloud login` automates this capture. `o2cloud logout` ends the session
+  with `POST /sapi/login?action=logout` (confirmed live 2026-12-09: empty `data`, and the same
+  session answers HTTP 401 afterwards; other sessions of the account are unaffected) and then
+  clears local credentials.
 
 ## Envelopes (confirmed)
 

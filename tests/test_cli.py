@@ -161,9 +161,18 @@ def test_login_browser_mode_is_auth_error_without_playwright(monkeypatch) -> Non
 
 
 def test_logout_clears_session() -> None:
-    SecretStore("default").set("token", TOKEN)
-    result = runner.invoke(app, ["logout", "--json"])
+    SecretStore("default").store_token(
+        TOKEN, cookie=f"JSESSIONID=PLACEHOLDER; validationKey={TOKEN}"
+    )
+    with respx.mock:
+        revoke = respx.post(f"{SAPI}/login").mock(
+            return_value=httpx.Response(200, json={"data": {}, "responsetime": 1})
+        )
+        respx.get(f"{SAPI}/profile").mock(return_value=httpx.Response(401))
+        result = runner.invoke(app, ["logout", "--json"])
     assert result.exit_code == 0
+    assert revoke.called
+    assert _json(result.stdout)["data"]["server_session"] == "revoked"
     assert SecretStore("default").token is None
 
 
