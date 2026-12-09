@@ -70,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Accepted uploads no longer crash:** the live upload host answers
+  `"success": "Media uploaded successfully"` (text, not a JSON boolean). `UploadResult`
+  declared `success` as a strict boolean, so every accepted upload ended in an uncaught
+  `ValidationError` after the file was already stored: no JSON envelope, no item id. The model
+  now accepts the text form (and numeric ids). Found by the first live QA run.
 - **Frozen exit codes through the declared console entry point:** `o2cloud.cli:entrypoint`
   called `app(standalone_mode=False)` and discarded the exit code Typer returns in that mode, so
   every domain error (auth `2`, not found `3`, conflict `4`, command-level usage `1`, batch

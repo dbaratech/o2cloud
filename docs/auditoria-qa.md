@@ -232,7 +232,7 @@ raíz y la papelera seguía vacía.
 | ID | Severidad | Defecto | Evidencia |
 | --- | --- | --- | --- |
 | `F-034` | **Incidencia externa (no es un defecto del producto)** | El servidor de O2 no acepta ninguna subida con contenido | El servidor de subidas responde HTTP 200 con `MED-1048 "Multipart upload request without valid binary"`. Solo se acepta el fichero de 0 bytes. En la primera tanda entraron 4 de unas 50 subidas (70.000, 1.000, 3.000 y 3.000 bytes; el mismo contenido de 1.000 bytes falló en otras dos pruebas); después, 0 de 47 en cuatro diagnósticos que variaron nombre, tamaño (1 byte–70 KB), pausa (20 s y 15 min), conexión nueva por intento, fichero como bytes o como descriptor, `User-Agent` e identificador de dispositivo. Con la parte `file` antes que `data` el error cambia a `COM-1013`, lo que indica que el servidor sí interpreta el multipart. La cuota no es la causa (0,2 % usado). |
-| `F-033` | Alto | Una subida aceptada termina en traza | La respuesta real es `{"success": "Media uploaded successfully", "status": "V", …}`; `UploadResult.success` está declarado como booleano y la validación falla. El fichero queda subido, pero la CLI sale sin sobre JSON y sin devolver el `id`. Además `"V"` no está entre los estados que `MediaApi.upload` considera validados. |
+| `F-033` | Alto · **corregido** en `qa/resultados-en-vivo` | Una subida aceptada termina en traza | La respuesta real es `{"success": "Media uploaded successfully", "status": "V", …}`; `UploadResult.success` está declarado como booleano y la validación falla. El fichero queda subido, pero la CLI sale sin sobre JSON y sin devolver el `id`. Además `"V"` no está entre los estados que `MediaApi.upload` considera validados. |
 | `F-032` | Alto | `whoami` y `account` devuelven la identidad vacía | `GET /sapi/profile` anida los datos en `user.generic` (`userid`, `useremail`, `firstname`, `lastname`, `active`) y los teléfonos en `user.phones`; el modelo `Account` los busca en el primer nivel. Como `login --verify` no obtiene `account_id`, el aislamiento por cuenta de `SEC-03` no llega a activarse (el `session.json` real no lo contiene). |
 | `F-035` | Bajo | `share revoke` de un identificador inexistente responde éxito | Confirmado en vivo con un id que no existe. |
 
@@ -261,5 +261,10 @@ servidor y que reintente más tarde.
   `tree -L 1` equivalente a `ls`, y ausencia de URLs firmadas y de la clave de sesión en
   listados y en `--verbose`.
 
-El resto de §7 sigue pendiente hasta que el servidor de O2 vuelva a aceptar subidas.
+El servidor de O2 volvió a aceptar subidas esa misma tarde. Antes de relanzar la batería se
+corrigió `F-033` (`UploadResult` acepta `success` como texto; 2 pruebas nuevas, la suite del
+proyecto queda en 396) y se añadieron a la batería una pausa entre llamadas en vivo
+(`O2CLOUD_QA_PACE`, 1,5 s por defecto) y un cortacircuitos que detiene la tanda, con su
+limpieza, tras 4 rechazos `MED-1048` seguidos. El resto de §7 sigue pendiente de esa nueva
+ejecución.
 

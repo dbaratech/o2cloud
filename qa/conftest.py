@@ -270,6 +270,32 @@ def _real_state_dir() -> Path:
     return Path(user_state_dir("o2cloud"))
 
 
+# Pausa antes de cada llamada en vivo y cortacircuitos: el 9-dic-2026 el servidor de subidas de
+# O2 rechazó durante horas toda subida con contenido (``MED-1048``), también desde su portal
+# web. Seguir insistiendo no aporta información y puede agravar una restricción de la cuenta.
+LIVE_PACE_S = float(os.environ.get("O2CLOUD_QA_PACE", "1.5"))
+UPLOAD_REJECTIONS_LIMIT = int(os.environ.get("O2CLOUD_QA_MAX_UPLOAD_REJECTIONS", "4"))
+_UPLOAD_HEALTH = {"rejected_in_a_row": 0}
+
+
+def _note_upload_health(args: Sequence[str], res: Result) -> None:
+    if "MED-1048" in res.out or "MED-1048" in res.err:
+        _UPLOAD_HEALTH["rejected_in_a_row"] += 1
+    elif args and args[0] == "upload" and "--dry-run" not in args and res.rc == 0:
+        _UPLOAD_HEALTH["rejected_in_a_row"] = 0
+
+
+@pytest.fixture(autouse=True)
+def _stop_when_uploads_are_rejected(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Detiene la sesión (con su limpieza) si el servidor rechaza varias subidas seguidas."""
+    yield
+    if _UPLOAD_HEALTH["rejected_in_a_row"] >= UPLOAD_REJECTIONS_LIMIT:
+        request.session.shouldstop = (
+            f"el servidor de O2 ha rechazado {_UPLOAD_HEALTH['rejected_in_a_row']} subidas "
+            "seguidas (MED-1048); se detiene la tanda para no insistir"
+        )
+
+
 @dataclasses.dataclass
 class Live:
     """Sesión real: llavero real (lectura), config/estado aislados, carpeta remota sandbox."""
@@ -282,9 +308,13 @@ class Live:
     def run(self, *args: str, **kw: Any) -> Result:
         extra = kw.pop("env_extra", None) or {}
         kw.setdefault("timeout", 300.0)
-        return run_cli(
+        if LIVE_PACE_S > 0:
+            time.sleep(LIVE_PACE_S)  # no lanzar ráfagas contra un servicio sin API oficial
+        res = run_cli(
             args, env={**self.env, **extra}, cwd=kw.pop("cwd", self.cwd), kind="live", **kw
         )
+        _note_upload_health(args, res)
+        return res
 
     def j(self, *args: str, **kw: Any) -> Any:
         """Ejecuta con --json y devuelve ``data`` exigiendo éxito."""

@@ -180,6 +180,45 @@ def test_upload_choreography_saves_then_validates(tmp_path: Path) -> None:
 
 
 @respx.mock
+def test_upload_accepts_the_live_success_message(tmp_path: Path) -> None:
+    """The real upload host sends ``success`` as text and a numeric-looking id.
+
+    Observed live on 2026-12-09: ``{"success": "Media uploaded successfully", "status": "V",
+    ...}``. Declaring ``success`` as a strict boolean made every accepted upload end in an
+    uncaught ``ValidationError`` after the file was already stored.
+    """
+    src = tmp_path / "hello.txt"
+    src.write_text("hi")
+    respx.post(UPLOAD).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "success": "Media uploaded successfully",
+                "id": 123456789,
+                "etag": "etag-1",
+                "status": "V",
+                "type": "file",
+                "responsetime": 1796800000000,
+            },
+        )
+    )
+    respx.post(f"{SAPI}/media").mock(return_value=_ok({"ids": []}))
+    with _client() as client:
+        result = MediaApi(client).upload(src)
+    assert result.success is True
+    assert result.id == "123456789"
+    assert result.validation_state == "validated"
+
+
+def test_upload_result_treats_negative_text_as_not_successful() -> None:
+    from o2cloud.api.models import UploadResult
+
+    assert UploadResult.model_validate({"success": "false", "id": "1"}).success is False
+    assert UploadResult.model_validate({"success": "", "id": "1"}).success is False
+    assert UploadResult.model_validate({"id": "1"}).success is False
+
+
+@respx.mock
 def test_delete_soft_by_default_and_permanent() -> None:
     soft_route = respx.post(f"{SAPI}/media/picture").mock(return_value=_ok({"success": True}))
     hard_route = respx.post(f"{SAPI}/media").mock(return_value=_ok({"success": True}))

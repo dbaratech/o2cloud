@@ -271,6 +271,26 @@ class UploadResult(BaseModel):
     )
     validation_detail: str | None = None
 
+    @field_validator("success", mode="before")
+    @classmethod
+    def _coerce_success(cls, value: object) -> object:
+        """The live upload host answers ``"success": "Media uploaded successfully"``.
+
+        Captured fixtures used a JSON boolean, but the real service sends a human message.
+        Failures never reach this model (they arrive as an ``error`` envelope and raise
+        earlier), so any non-empty text that is not an explicit negative means accepted.
+        """
+        if isinstance(value, str):
+            return value.strip().lower() not in {"", "false", "0", "no", "ko", "error", "failed"}
+        return value
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _coerce_id(cls, value: object) -> object:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return str(int(value))
+        return value
+
 
 class ValidationEntry(BaseModel):
     """One ``{id, status}`` from ``action=get-validation-status``."""
