@@ -2,7 +2,7 @@
 
 **Fecha:** 9 de diciembre de 2026
 **Versión probada:** `0.6.0`, commit `f90fbcf` (`main` = `origin/main`)
-**Actualización del mismo día:** `F-004` corregido y fusionado en `main` (`1aff7f4`); primera ejecución en vivo en §8
+**Actualización del mismo día:** `F-004`, `F-033` y `F-036` corregidos y fusionados en `main`; primera ejecución en vivo en §8
 **Plataforma:** macOS ARM64, Python 3.11.15
 **Batería:** [`qa/`](../qa) — pruebas de caja negra que lanzan la CLI como proceso, igual que un usuario o un agente.
 
@@ -11,9 +11,10 @@
 El producto tiene buenas defensas de fondo (secretos, aislamiento de perfiles, guardas de `sync`,
 privilegio mínimo en MCP, cabeceras y anti-rebinding en los servidores locales), y todas ellas
 han pasado las pruebas. **El commit auditado no está listo para publicarse** por un defecto
-crítico (ya corregido en rama, pendiente de fusionar) y varios altos todavía abiertos:
+crítico (ya corregido en `main`), varios altos todavía abiertos y una incógnita en vivo sin
+resolver (`F-034`):
 
-1. **`F-004` — los errores salen con código 0 (corregido en rama).** Con el punto de entrada que declara
+1. **`F-004` — los errores salen con código 0 (corregido).** Con el punto de entrada que declara
    `pyproject.toml`, cualquier error de dominio (sin sesión, no encontrado, conflicto…) termina
    con código de salida `0`. Rompe el contrato central del producto y puede causar pérdida de
    datos en scripts (`o2cloud upload f && rm f`).
@@ -24,9 +25,12 @@ crítico (ya corregido en rama, pendiente de fusionar) y varios altos todavía a
    (`F-027`, `F-028`): MCP muere con un JSON muy anidado o un índice corrupto; WebDAV queda
    inutilizable si la contraseña lleva acentos.
 
-**La primera ejecución en vivo (§8) quedó bloqueada por una incidencia externa: el servidor de
-subidas de O2 rechaza cualquier fichero con contenido, también desde su portal web oficial**
-(`F-034`). Además, cuando el servidor sí acepta una subida, la CLI termina en traza (`F-033`). Como casi todas las pruebas que modifican la nube empiezan
+**La primera ejecución en vivo (§8) quedó bloqueada: la cuenta dejó de aceptar subidas con
+contenido durante horas, también desde el portal web oficial de O2** (`F-034`). No está
+determinado si lo provocan las subidas de `o2cloud` o fue una avería de O2; hasta saberlo, la
+subida con `o2cloud` debe tratarse como **no verificada y potencialmente dañina para la
+cuenta**. Además, cuando el servidor sí aceptaba una subida, la CLI terminaba en traza
+(`F-033`, corregido). Como casi todas las pruebas que modifican la nube empiezan
 subiendo un fichero, `sync`, mover, copiar, borrar y restaurar siguen **sin verificación de
 extremo a extremo** (la propia hoja de ruta declara `sync` como «Complete (mocked) |
 Unverified live»).
@@ -231,26 +235,40 @@ raíz y la papelera seguía vacía.
 
 | ID | Severidad | Defecto | Evidencia |
 | --- | --- | --- | --- |
-| `F-034` | **Incidencia externa (no es un defecto del producto)** | El servidor de O2 no acepta ninguna subida con contenido | El servidor de subidas responde HTTP 200 con `MED-1048 "Multipart upload request without valid binary"`. Solo se acepta el fichero de 0 bytes. En la primera tanda entraron 4 de unas 50 subidas (70.000, 1.000, 3.000 y 3.000 bytes; el mismo contenido de 1.000 bytes falló en otras dos pruebas); después, 0 de 47 en cuatro diagnósticos que variaron nombre, tamaño (1 byte–70 KB), pausa (20 s y 15 min), conexión nueva por intento, fichero como bytes o como descriptor, `User-Agent` e identificador de dispositivo. Con la parte `file` antes que `data` el error cambia a `COM-1013`, lo que indica que el servidor sí interpreta el multipart. La cuota no es la causa (0,2 % usado). |
-| `F-033` | Alto · **corregido** en `qa/resultados-en-vivo` | Una subida aceptada termina en traza | La respuesta real es `{"success": "Media uploaded successfully", "status": "V", …}`; `UploadResult.success` está declarado como booleano y la validación falla. El fichero queda subido, pero la CLI sale sin sobre JSON y sin devolver el `id`. Además `"V"` no está entre los estados que `MediaApi.upload` considera validados. |
+| `F-034` | **Crítico si se confirma · causa sin determinar** | La cuenta deja de aceptar subidas con contenido durante horas, portal oficial incluido | El servidor de subidas responde HTTP 200 con `MED-1048 "Multipart upload request without valid binary"`. Solo se acepta el fichero de 0 bytes. En la primera tanda entraron 4 de unas 50 subidas (70.000, 1.000, 3.000 y 3.000 bytes; el mismo contenido de 1.000 bytes falló en otras dos pruebas); después, 0 de 47 en cuatro diagnósticos que variaron nombre, tamaño (1 byte–70 KB), pausa (20 s y 15 min), conexión nueva por intento, fichero como bytes o como descriptor, `User-Agent` e identificador de dispositivo. Con la parte `file` antes que `data` el error cambia a `COM-1013`, lo que indica que el servidor sí interpreta el multipart. La cuota no es la causa (0,2 % usado). |
+| `F-033` | Alto · **corregido** | Una subida aceptada termina en traza | La respuesta real es `{"success": "Media uploaded successfully", "status": "V", …}`; `UploadResult.success` está declarado como booleano y la validación falla. El fichero queda subido, pero la CLI sale sin sobre JSON y sin devolver el `id`. Además `"V"` no está entre los estados que `MediaApi.upload` considera validados. |
 | `F-032` | Alto | `whoami` y `account` devuelven la identidad vacía | `GET /sapi/profile` anida los datos en `user.generic` (`userid`, `useremail`, `firstname`, `lastname`, `active`) y los teléfonos en `user.phones`; el modelo `Account` los busca en el primer nivel. Como `login --verify` no obtiene `account_id`, el aislamiento por cuenta de `SEC-03` no llega a activarse (el `session.json` real no lo contiene). |
 | `F-035` | Bajo | `share revoke` de un identificador inexistente responde éxito | Confirmado en vivo con un id que no existe. |
-| `F-036` | Medio · **corregido** en `qa/resultados-en-vivo` | `logout` solo borraba las credenciales locales; la sesión seguía viva horas en O2 | El código y `SECURITY.md` decían que no había llamada de cierre confirmada. Se confirmó en vivo que `POST /sapi/login?action=logout` invalida la sesión (401 justo después). `logout` ahora la usa antes de limpiar lo local; `--local-only` conserva el comportamiento anterior. 22 pruebas nuevas en `tests/` y 3 de caja negra en `qa/` (suite del proyecto: 418). Revisado dos veces con Codex: sin hallazgos graves. Resueltas sus observaciones de prioridad media (el resultado lo decide una comprobación posterior en conexión nueva, limpieza local garantizada, credenciales fijadas durante los reintentos, credenciales incompletas no se envían). Quedan anotadas dos: un `login` simultáneo al `logout` del mismo perfil puede perder sus credenciales recién guardadas (ya ocurría antes), y una pasarela que responda 404 con JSON a la comprobación se informa como «no cerrada» en vez de «sin confirmar». Pendiente: validar el comando completo contra O2 real (solo se confirmó en vivo la llamada). |
+| `F-036` | Medio · **corregido** | `logout` solo borraba las credenciales locales; la sesión seguía viva horas en O2 | El código y `SECURITY.md` decían que no había llamada de cierre confirmada. Se confirmó en vivo que `POST /sapi/login?action=logout` invalida la sesión (401 justo después). `logout` ahora la usa antes de limpiar lo local; `--local-only` conserva el comportamiento anterior. 22 pruebas nuevas en `tests/` y 3 de caja negra en `qa/` (suite del proyecto: 418). Revisado dos veces con Codex: sin hallazgos graves. Resueltas sus observaciones de prioridad media (el resultado lo decide una comprobación posterior en conexión nueva, limpieza local garantizada, credenciales fijadas durante los reintentos, credenciales incompletas no se envían). Quedan anotadas dos: un `login` simultáneo al `logout` del mismo perfil puede perder sus credenciales recién guardadas (ya ocurría antes), y una pasarela que responda 404 con JSON a la comprobación se informa como «no cerrada» en vez de «sin confirmar». Pendiente: validar el comando completo contra O2 real (solo se confirmó en vivo la llamada). |
 
-**`F-034` no es un defecto de `o2cloud`.** El titular reprodujo el fallo desde el portal web
-oficial (`cloud.o2online.es`) con Chrome y Safari, con y sin ventana privada y con y sin VPN:
-el portal muestra «La subida ha fallado» y la petición a `upload.cloud.o2online.es` devuelve
-HTTP 200 con el mismo cuerpo, `{"error":{"code":"MED-1048","message":"Multipart upload
-request without valid binary"}}`. A las 14:58 el producto seguía recibiendo ese rechazo.
+**`F-034`: lo que se sabe y lo que no.** Cronología del 9 de diciembre:
 
-Queda sin determinar si es una avería del servicio de O2 o una restricción sobre la cuenta.
-No se puede descartar que la ráfaga de subidas de prueba de esta auditoría (unas 100 en media
-hora) la provocara, aunque la tercera subida de la primera tanda ya fue rechazada. Lección
-para la batería: las pruebas en vivo deben espaciar las subidas.
+| Hora | `o2cloud` | Portal web oficial |
+| --- | --- | --- |
+| 14:04–14:28 | ~100 intentos de subida; entran 4 al principio y después ninguno | — |
+| 14:40–15:00 | 1 intento, rechazado | rechaza (Chrome, Safari, ventana privada, con y sin VPN), mismo `MED-1048` |
+| 15:00–18:25 | sin actividad; la sesión caduca | hacia las 18:25 vuelve a aceptar subidas |
+| 18:55–19:01 | sesión nueva; 14 intentos espaciados, entran 2 | vuelve a rechazar |
+| 19:10 en adelante | sesión cerrada en el servidor; sin actividad | sigue rechazando con sesión propia recién abierta |
 
-Lo que sí es mejorable en el producto ante este caso: `MED-1048` llega al usuario como un
-`server_error` genérico (salida 1); no hay nada que le diga que el problema está en el
-servidor y que reintente más tarde.
+- **Descartado con pruebas:** la cuota (0,2 % usado); la forma de la petición (es la que el
+  proyecto capturó del portal, y el mismo fichero entra una vez y se rechaza la siguiente);
+  nombre, tamaño (1 byte–70 KB), `User-Agent`, identificador de dispositivo y conexión nueva
+  por intento; y que dos sesiones de la misma cuenta se estorben (sin ninguna sesión de
+  `o2cloud` viva, el portal seguía rechazando).
+- **Hipótesis principal, sin confirmar:** las subidas de `o2cloud` disparan un límite o un
+  filtro antiabuso de O2 **por cuenta** que bloquea todas las subidas durante horas. El portal
+  solo se recuperó tras tres horas y media sin actividad de la CLI y volvió a fallar tras 14
+  intentos nuevos.
+- **Alternativa no descartada:** una avería intermitente del servicio de O2 ese día y
+  coincidencia de horas.
+
+Protocolo para separarlas con una sola subida de `o2cloud`, cuando el portal vuelva a
+funcionar: (0) cinco ficheros por el portal sin sesión de la CLI; (1) `o2cloud login` y solo
+lecturas, y otros cinco por el portal; (2) una subida con `o2cloud` y otros cinco por el portal.
+
+Mejorable en el producto en cualquier caso: `MED-1048` llega como un `server_error` genérico
+(salida 1), sin indicar que el rechazo viene del servidor ni si conviene reintentar.
 
 ### Hipótesis resueltas
 
@@ -262,10 +280,9 @@ servidor y que reintente más tarde.
   `tree -L 1` equivalente a `ls`, y ausencia de URLs firmadas y de la clave de sesión en
   listados y en `--verbose`.
 
-El servidor de O2 volvió a aceptar subidas esa misma tarde. Antes de relanzar la batería se
-corrigió `F-033` (`UploadResult` acepta `success` como texto; 2 pruebas nuevas, la suite del
-proyecto queda en 396) y se añadieron a la batería una pausa entre llamadas en vivo
-(`O2CLOUD_QA_PACE`, 1,5 s por defecto) y un cortacircuitos que detiene la tanda, con su
-limpieza, tras 4 rechazos `MED-1048` seguidos. El resto de §7 sigue pendiente de esa nueva
-ejecución.
+Esa misma tarde se corrigió `F-033` (`UploadResult` acepta `success` como texto) y se
+añadieron a la batería una pausa entre llamadas en vivo (`O2CLOUD_QA_PACE`, 1,5 s por
+defecto) y un cortacircuitos que detiene la tanda, con su limpieza, tras 4 rechazos
+`MED-1048` seguidos. **La batería en vivo de ficheros, sincronización e interfaces no debe
+ejecutarse hasta resolver `F-034`** con el protocolo anterior; el resto de §7 sigue pendiente.
 
