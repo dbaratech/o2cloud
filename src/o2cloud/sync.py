@@ -33,11 +33,9 @@ from __future__ import annotations
 
 import contextlib
 import enum
-import fnmatch
 import hashlib
 import json
 import os
-import re
 import shutil
 import sys
 import threading
@@ -245,10 +243,12 @@ class Manifest:
 
 def _quarantine_corrupt_manifest(path: Path) -> Path | None:
     """Save a non-destructive copy of a corrupt manifest for user recovery."""
+    from ._fs_private import atomic_write_private_text
+
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup = path.with_name(f"{path.name}.corrupt.{ts}.bak")
     try:
-        shutil.copy2(path, backup)
+        atomic_write_private_text(backup, path.read_text(encoding="utf-8", errors="replace"))
         return backup
     except OSError:
         return None
@@ -655,7 +655,9 @@ class SyncLock:
         return stale and not active
 
     def __enter__(self) -> SyncLock:
-        self.lockfile.parent.mkdir(parents=True, exist_ok=True)
+        from ._fs_private import ensure_private_dir
+
+        ensure_private_dir(self.lockfile.parent)
         resolved = self.lockfile.resolve()
         with _PROCESS_LOCKS_GUARD:
             if resolved in _PROCESS_HELD_LOCKS:
@@ -757,6 +759,8 @@ class ManifestWriter:
 
     def append_journal(self, record: dict[str, Any]) -> None:
         """Append a structured recovery/audit entry to the sync journal."""
+        from ._fs_private import append_private_line
+
         jpath = _journal_path(self._path)
         entry = {
             "ts": datetime.now(UTC).isoformat(),
@@ -764,9 +768,7 @@ class ManifestWriter:
             **record,
         }
         with self._lock:
-            jpath.parent.mkdir(parents=True, exist_ok=True)
-            with jpath.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            append_private_line(jpath, json.dumps(entry, ensure_ascii=False))
 
     def commit(
         self,
@@ -802,15 +804,13 @@ class ManifestWriter:
             self._flush()
 
     def _flush(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        data = self._manifest.to_json()
-        with tmp.open("w", encoding="utf-8") as fh:
-            fh.write(data)
-            fh.flush()
-            with contextlib.suppress(OSError):
-                os.fsync(fh.fileno())
-        tmp.replace(self._path)
+        from ._fs_private import atomic_write_private_text
+
+        atomic_write_private_text(self._path, self._manifest.to_json())
+
+
+MAX_IGNORE_PATTERN_LEN = 256
+MAX_IGNORE_PATTERNS = 500
 
 
 def load_ignore_patterns(path: Path) -> list[str]:
@@ -820,7 +820,11 @@ def load_ignore_patterns(path: Path) -> list[str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
+        if len(line) > MAX_IGNORE_PATTERN_LEN:
+            raise UsageError(f"exclude pattern exceeds max length ({MAX_IGNORE_PATTERN_LEN} chars)")
         patterns.append(line)
+        if len(patterns) > MAX_IGNORE_PATTERNS:
+            raise UsageError(f"exclude file exceeds max pattern count ({MAX_IGNORE_PATTERNS})")
     return patterns
 
 
@@ -834,36 +838,93 @@ def _is_internal_temp_file(rel_path: str) -> bool:
     )
 
 
-def _compile_glob(pattern: str) -> re.Pattern[str]:
-    """Compile a POSIX glob with ``**`` support into an anchored regex."""
-    out: list[str] = ["^"]
+class _GlobMatcher:
+    """Linear-time O(N*M) Thompson-NFA POSIX glob matcher (immune to ReDoS backtracking)."""
+
+    __slots__ = ("_tokens",)
+
+    def __init__(self, tokens: tuple[tuple[str, str], ...]) -> None:
+        self._tokens = tokens
+
+    def match(self, text: str) -> bool:
+        tokens = self._tokens
+        m = len(tokens)
+        states: set[int] = set()
+
+        def _add_closure(target: set[int], idx: int) -> None:
+            while idx <= m and idx not in target:
+                target.add(idx)
+                if idx < m and tokens[idx][0] in ("any_dir", "any_all", "any_seg"):
+                    idx += 1
+                else:
+                    break
+
+        _add_closure(states, 0)
+        for ch in text:
+            nxt: set[int] = set()
+            for idx in states:
+                if idx >= m:
+                    continue
+                kind, val = tokens[idx]
+                if kind == "any_dir":
+                    _add_closure(nxt, idx)
+                    if ch == "/":
+                        _add_closure(nxt, idx + 1)
+                elif kind == "any_all":
+                    _add_closure(nxt, idx)
+                elif kind == "any_seg":
+                    if ch != "/":
+                        _add_closure(nxt, idx)
+                elif kind == "one_seg":
+                    if ch != "/":
+                        _add_closure(nxt, idx + 1)
+                elif kind == "lit" and ch == val:
+                    _add_closure(nxt, idx + 1)
+            states = nxt
+            if not states:
+                return False
+        return m in states
+
+
+def _compile_glob(pattern: str) -> _GlobMatcher:
+    """Compile a POSIX glob with ``**`` support into a non-backtracking NFA matcher."""
+    if len(pattern) > MAX_IGNORE_PATTERN_LEN:
+        raise UsageError(f"exclude pattern exceeds max length ({MAX_IGNORE_PATTERN_LEN} chars)")
+    tokens: list[tuple[str, str]] = []
     i = 0
     n = len(pattern)
     while i < n:
         ch = pattern[i]
         if ch == "*":
             if i + 1 < n and pattern[i + 1] == "*":
-                if i + 2 < n and pattern[i + 2] == "/":
-                    out.append("(?:.*/)?")
-                    i += 3
-                else:
-                    out.append(".*")
+                # Collapse runs of 2+ '*' into '**'.
+                while i + 1 < n and pattern[i + 1] == "*":
+                    i += 1
+                if i + 1 < n and pattern[i + 1] == "/":
+                    if not tokens or tokens[-1][0] != "any_dir":
+                        tokens.append(("any_dir", ""))
                     i += 2
+                else:
+                    if not tokens or tokens[-1][0] != "any_all":
+                        tokens.append(("any_all", ""))
+                    i += 1
             else:
-                out.append("[^/]*")
+                if not tokens or tokens[-1][0] not in ("any_seg", "any_all"):
+                    tokens.append(("any_seg", ""))
                 i += 1
         elif ch == "?":
-            out.append("[^/]")
+            tokens.append(("one_seg", ""))
             i += 1
         else:
-            out.append(re.escape(ch))
+            tokens.append(("lit", ch))
             i += 1
-    out.append("$")
-    return re.compile("".join(out))
+    return _GlobMatcher(tuple(tokens))
 
 
 def is_excluded(rel_path: str, patterns: Sequence[str]) -> bool:
     """Return True if *rel_path* (POSIX relative path) matches any exclude pattern."""
+    if len(patterns) > MAX_IGNORE_PATTERNS:
+        raise UsageError(f"too many exclude patterns (max {MAX_IGNORE_PATTERNS})")
     norm = rel_path.replace("\\", "/").lstrip("/")
     if not norm:
         return False
@@ -872,6 +933,8 @@ def is_excluded(rel_path: str, patterns: Sequence[str]) -> bool:
         pat = raw.strip().replace("\\", "/")
         if not pat or pat.startswith("#"):
             continue
+        if len(pat) > MAX_IGNORE_PATTERN_LEN:
+            raise UsageError(f"exclude pattern exceeds max length ({MAX_IGNORE_PATTERN_LEN} chars)")
         dir_only = pat.endswith("/")
         while pat.startswith("./"):
             pat = pat[2:]
@@ -882,7 +945,8 @@ def is_excluded(rel_path: str, patterns: Sequence[str]) -> bool:
             continue
         if "/" not in pat:
             target_segments = segments[:-1] if dir_only else segments
-            if any(fnmatch.fnmatchcase(seg, pat) for seg in target_segments):
+            matcher = _compile_glob(pat)
+            if any(matcher.match(seg) for seg in target_segments):
                 return True
         else:
             if dir_only:
@@ -898,9 +962,20 @@ def sync_status(
     remote_root: str,
     *,
     profile: str = DEFAULT_PROFILE,
+    base_url: str | None = None,
+    account_id: str | None = None,
 ) -> dict[str, object]:
     """Inspect local baseline manifest and lock state for a sync pair (no network)."""
-    mpath = manifest_path(local_root, remote_root, profile=profile)
+    from .secrets import normalize_profile
+
+    norm_profile = normalize_profile(profile)
+    mpath = manifest_path(
+        local_root,
+        remote_root,
+        profile=norm_profile,
+        base_url=base_url,
+        account_id=account_id,
+    )
     exists = mpath.exists()
     corrupt_error: str | None = None
     manifest = Manifest()
@@ -912,7 +987,7 @@ def sync_status(
     lock = SyncLock(mpath)
     locked, stale = _probe_lock_state(lock.lockfile)
     return {
-        "profile": profile,
+        "profile": norm_profile,
         "local": str(local_root),
         "remote": normalize_remote(remote_root),
         "manifest": str(mpath),
@@ -921,6 +996,8 @@ def sync_status(
         **({"corrupt_error": corrupt_error} if corrupt_error else {}),
         "schema_version": manifest.schema_version,
         "generation": manifest.generation,
+        "base_url": manifest.base_url or None,
+        "account_id": manifest.account_id,
         "entries": len(manifest.entries),
         "tombstones": len(manifest.tombstones),
         "locked": locked,
@@ -933,16 +1010,27 @@ def reset_baseline(
     remote_root: str,
     *,
     profile: str = DEFAULT_PROFILE,
+    base_url: str | None = None,
+    account_id: str | None = None,
 ) -> dict[str, object]:
     """Delete the local sync manifest under lock without touching local or remote files."""
-    mpath = manifest_path(local_root, remote_root, profile=profile)
+    from .secrets import normalize_profile
+
+    norm_profile = normalize_profile(profile)
+    mpath = manifest_path(
+        local_root,
+        remote_root,
+        profile=norm_profile,
+        base_url=base_url,
+        account_id=account_id,
+    )
     removed = False
     with SyncLock(mpath):
         if mpath.exists():
             mpath.unlink()
             removed = True
     return {
-        "profile": profile,
+        "profile": norm_profile,
         "local": str(local_root),
         "remote": normalize_remote(remote_root),
         "manifest": str(mpath),
@@ -972,9 +1060,28 @@ def _compute_plan_id(
 class SyncEngine:
     """Three-way directory sync over the injected service."""
 
-    def __init__(self, service: O2CloudService, *, profile: str = DEFAULT_PROFILE) -> None:
+    def __init__(
+        self,
+        service: O2CloudService,
+        *,
+        profile: str = DEFAULT_PROFILE,
+        account_id: str | None = None,
+    ) -> None:
+        from .secrets import normalize_profile
+
         self.service = service
-        self.profile = profile
+        self.profile = normalize_profile(profile)
+        self._explicit_account_id = account_id.strip() if account_id else None
+
+    def _active_account_id(self) -> str | None:
+        if self._explicit_account_id:
+            return self._explicit_account_id
+        from .session import load_session
+
+        meta = load_session(self.profile)
+        if meta is not None and meta.account_id:
+            return meta.account_id.strip() or None
+        return None
 
     # --- root validation --------------------------------------------------
     def _validate_local_root(
@@ -986,10 +1093,10 @@ class SyncEngine:
         bootstrap_local: bool = False,
         allow_volume_change: bool = False,
     ) -> int | None:
-        """Verify local root type, existence, origin scope, and volume identity (P0-01/P0-05)."""
-        # Refuse silent cross-origin baseline reuse on the same profile (P0-05).
+        """Verify local root type, existence, origin/account scope, and volume identity."""
+        # Refuse silent cross-origin or cross-account baseline reuse on the same profile (P0-05).
         current_origin = self.service.config.base_url.rstrip("/").lower()
-        if manifest.entries and manifest.base_url:
+        if manifest.base_url:
             stored_origin = manifest.base_url.rstrip("/").lower()
             if stored_origin != current_origin:
                 raise ConflictError(
@@ -1001,6 +1108,20 @@ class SyncEngine:
                         "current_base_url": self.service.config.base_url,
                     },
                 )
+        current_account = self._active_account_id()
+        if (
+            manifest.account_id
+            and current_account
+            and manifest.account_id.strip() != current_account
+        ):
+            raise ConflictError(
+                f"sync manifest belongs to account {manifest.account_id!r}, not "
+                f"{current_account!r} — use a separate --profile or run --reset-baseline",
+                detail={
+                    "stored_account_id": manifest.account_id,
+                    "current_account_id": current_account,
+                },
+            )
         if local_root.exists():
             if not local_root.is_dir():
                 raise UsageError(
@@ -1437,12 +1558,15 @@ class SyncEngine:
                 local_root.mkdir(parents=True, exist_ok=True)
                 dev_id = _get_device_id(local_root)
 
-            # Record canonical roots & volume identity in manifest metadata.
+            # Record canonical roots, volume identity, origin & account in manifest metadata.
             manifest.local_root = _canonical_local_str(local_root)
             manifest.remote_root = norm_remote
             if dev_id is not None:
                 manifest.local_device_id = dev_id
             manifest.base_url = self.service.config.base_url
+            active_account = self._active_account_id()
+            if active_account:
+                manifest.account_id = active_account
 
             writer = ManifestWriter(mpath, manifest)
             run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + f"-g{manifest.generation + 1}"
@@ -1535,12 +1659,29 @@ class SyncEngine:
         remote_id = remote_item.id if remote_item is not None else None
         try:
             if action.op == "upload":
+                resolved_root = local_root.resolve()
                 local_file = local_root / path
-                if not local_file.is_file():
+                cur = local_root
+                for part in Path(path).parts[:-1]:
+                    cur = cur / part
+                    if classify_local_entry(cur) != "dir":
+                        return SyncAction(
+                            op="failed",
+                            path=path,
+                            reason="refusing to traverse symlink or non-directory ancestor",
+                        )
+                kind = classify_local_entry(local_file)
+                if kind == "missing":
                     return SyncAction(
                         op="conflict",
                         path=path,
                         reason="local file disappeared before upload",
+                    )
+                if kind != "file" or not local_file.resolve().is_relative_to(resolved_root):
+                    return SyncAction(
+                        op="failed",
+                        path=path,
+                        reason="refusing to upload symlink, special entry, or out-of-root path",
                     )
                 sub = _dirname(path)
                 target_remote_dir = (
@@ -1575,8 +1716,47 @@ class SyncEngine:
                     remote_size=new_size,
                 )
             elif action.op == "download":
+                from .fs_mapping import preflight_local_path
+
                 resolved_root = local_root.resolve()
-                target_file = (resolved_root / path).resolve()
+                rel_parts = [p for p in path.split("/") if p]
+                pf = preflight_local_path(
+                    resolved_root,
+                    rel_parts,
+                    remote_path=remote_join(remote_root, path),
+                    item_id=remote_id,
+                    profile="windows_ntfs",
+                    auto_map=False,
+                )
+                if not pf.ok or pf.target_path is None:
+                    detail_msg = "; ".join(i.message for i in pf.issues)
+                    prefix_msg = (
+                        "refusing to write outside sync local root"
+                        if any(i.code == "traversal_segment" for i in pf.issues)
+                        else "invalid local sync target filename"
+                    )
+                    return SyncAction(
+                        op="failed",
+                        path=path,
+                        reason=f"{prefix_msg}: {detail_msg}" if detail_msg else prefix_msg,
+                    )
+                raw_target = resolved_root / Path(*rel_parts)
+                cur = resolved_root
+                for part in rel_parts[:-1]:
+                    cur = cur / part
+                    if classify_local_entry(cur) not in ("dir", "missing"):
+                        return SyncAction(
+                            op="failed",
+                            path=path,
+                            reason="refusing to traverse symlink or non-directory ancestor",
+                        )
+                if classify_local_entry(raw_target) in ("symlink", "reparse_point"):
+                    return SyncAction(
+                        op="failed",
+                        path=path,
+                        reason="refusing to overwrite symlink during sync download",
+                    )
+                target_file = raw_target.resolve()
                 if not target_file.is_relative_to(resolved_root):
                     return SyncAction(
                         op="failed",
@@ -1614,14 +1794,31 @@ class SyncEngine:
                 )
             elif action.op == "delete_local":
                 resolved_root = local_root.resolve()
-                target = (resolved_root / path).resolve()
+                raw_target = resolved_root / path
+                cur = resolved_root
+                for part in Path(path).parts[:-1]:
+                    cur = cur / part
+                    if classify_local_entry(cur) not in ("dir", "missing"):
+                        return SyncAction(
+                            op="failed",
+                            path=path,
+                            reason="refusing to traverse symlink or non-directory ancestor",
+                        )
+                raw_kind = classify_local_entry(raw_target)
+                if raw_kind not in ("file", "missing"):
+                    return SyncAction(
+                        op="failed",
+                        path=path,
+                        reason="refusing to delete symlink or non-regular local entry",
+                    )
+                target = raw_target.resolve()
                 if not target.is_relative_to(resolved_root):
                     return SyncAction(
                         op="failed",
                         path=path,
                         reason="refusing to delete outside sync local root",
                     )
-                if target.exists():
+                if raw_kind == "file" and target.exists():
                     # Revalidate precondition: abort if local file changed since scan!
                     expected_sig = local_sigs.get(path)
                     if expected_sig is not None and local_signature(target) != expected_sig:
@@ -1632,11 +1829,18 @@ class SyncEngine:
                         )
                     # Move to recoverable sync trash instead of irrecoverable unlink.
                     if trash_dir is not None:
+                        from ._fs_private import ensure_private_dir
+
+                        ensure_private_dir(trash_dir.parent.parent)
+                        ensure_private_dir(trash_dir.parent)
+                        ensure_private_dir(trash_dir)
                         backup_dest = (trash_dir / path).resolve()
                         trash_root_resolved = trash_dir.resolve()
                         if backup_dest.is_relative_to(trash_root_resolved):
-                            backup_dest.parent.mkdir(parents=True, exist_ok=True)
+                            ensure_private_dir(backup_dest.parent)
                             shutil.move(str(target), str(backup_dest))
+                            with contextlib.suppress(OSError):
+                                backup_dest.chmod(0o600)
                             if used_trash is not None:
                                 used_trash[0] = True
                             writer.append_journal(
@@ -1679,7 +1883,9 @@ class SyncEngine:
         except AuthError:
             raise
         except (O2CloudError, OSError) as exc:
-            reason = exc.message if isinstance(exc, O2CloudError) else str(exc)
+            from .logging import redact
+
+            reason = redact(exc.message if isinstance(exc, O2CloudError) else str(exc))
             return SyncAction(op="failed", path=path, reason=reason)
         return action
 

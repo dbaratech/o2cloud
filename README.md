@@ -45,21 +45,23 @@ Known limits and certification boundaries:
   are tracked separately as pending external certification (WSL counts as Linux).
 
 See [`docs/roadmap.md`](docs/roadmap.md) for the live capability & audit traceability matrix
-(`P0`–`P12` and `P0-01`–`P2-03`).
+(`P0`–`P12`, `P0-01`–`P2-03`, and `SEC-01`–`SEC-22`), and
+[`docs/auditoria-seguridad.md`](docs/auditoria-seguridad.md) for the full security audit and
+remediation ledger.
 
 ## Features
 
-- **Public Python SDK (`o2cloud.O2CloudClient`)** sharing the exact same validators, public DTOs, pagination, and error taxonomy as CLI and MCP.
+- **Public Python SDK (`o2cloud.O2CloudClient`)** sharing the exact same validators, allow-listed public DTOs (`MediaItem`, `Account`, `Plan`, `ShareLink`, `TrashItem`, `Label`), pagination, and error taxonomy as CLI and MCP.
 - **Full file management:** `ls`, `tree`, `stat`, `du`, `dedupe`, `verify`, `cat`, `url`, `upload`, `download`, `mkdir`, `mv` (including safe `--copy-and-trash` cross-parent folder workflow), `cp`, `rm` (`--permanent` requires `--yes`), `search`.
-- **Safe 3-way `sync`:** OS file lock acquired before baseline read, manifest v2 (`v1→v2` migration) with corrupt quarantine, unmounted-volume guard, incomplete-inventory delete protection, recoverable local trash, applicable plans (`--save-plan` / `--apply-plan`), and bounded-memory `--watch` (`--max-history`, `--events`).
+- **Safe 3-way `sync`:** OS file lock acquired before baseline read, manifest v2 (`v1→v2` migration) with corrupt quarantine, origin/account verification, unmounted-volume guard, incomplete-inventory delete protection, linear-time $O(N \cdot M)$ glob filtering (ReDoS-safe), recoverable local trash, applicable plans (`--save-plan` / `--apply-plan`), and bounded-memory `--watch` (`--max-history`, `--events`).
 - **Durable jobs & restore simulation (`o2cloud jobs`):** persistent job queue (`queued | active | paused | needs_session | conflict | partial | failed | completed | cancelled`), conflict resolution, duplicate-free retry, inventory export (`o2cloud index export`), and `jobs restore-dry-run`.
-- **Paginated SQLite WAL index (`o2cloud index` + `--cache`):** SQL-pushed `list`/`search` with opaque cursors (`--limit` / `--cursor`), per-branch coverage (`complete | partial | stale | uncovered`), and reproducible 1k/10k/100k benchmarks.
-- **Portable accessible TUI (`o2cloud tui`):** POSIX multibyte UTF-8 & Windows ConPTY input adapters, non-blocking background workers, 48-column responsive layout, readable UTC dates, and `--plain` screen-reader snapshot.
-- **Streaming WebDAV (`o2cloud serve webdav`):** chunked streaming GET with Range forwarding, bounded-spool PUT (`--max-body-size`), process-wide `--bwlimit`, RFC 4918 preconditions, and explicit non-loopback `--allow-remote` + auth guard.
-- **Local Web Console & Product HTTP API v1 (`o2cloud serve web`):** loopback-only WCAG 2.2 AA console with all 6 views (Conectar, Archivos, Almacenamiento, Trabajos y conflictos, Compartidos y papelera, Preferencias y diagnóstico) and OpenAPI 3.1 (`/api/v1/openapi.json`).
-- **Per-user daemon & desktop controller (`o2cloud daemon`, `o2cloud desktop`):** single-instance OS lock, user-only (`0600`) versioned IPC, opt-in OS autostart descriptors, and synchronized menu-bar/tray + desktop recovery workflows.
-- **Hardened `stdio` MCP server (`o2cloud mcp`):** read-only by default, strict JSON Schema validation, `--allow-local-root` path confinement, `isError` batch propagation, and allow-listed DTOs (zero signed URLs leaked).
-- **Bilingual CLI UX (`es`/`en` via `O2CLOUD_LANG`)** with human errors on `stderr` and machine JSON strictly on `stdout`.
+- **Paginated SQLite WAL index (`o2cloud index` + `--cache`):** origin/account-isolated SQL-pushed `list`/`search` with opaque bounded cursors (`--limit` / `--cursor`), per-branch coverage (`complete | partial | stale | uncovered`), and reproducible 1k/10k/100k benchmarks.
+- **Portable accessible TUI (`o2cloud tui`):** POSIX multibyte UTF-8 & Windows ConPTY input adapters, non-blocking background workers, ANSI/OSC/BiDi & Rich-markup sanitization, 48-column responsive layout, readable UTC dates, and `--plain` screen-reader snapshot.
+- **Hardened streaming WebDAV (`o2cloud serve webdav`):** chunked streaming GET with Range forwarding, `nosniff` + `sandbox` CSP headers, bounded-spool PUT (`--max-body-size`), 64 KiB non-PUT / 64-prop XML DoS caps, 512-entry LRU directory cache, process-wide `--bwlimit`, RFC 4918 preconditions, strict `Host` validation (anti-DNS-rebinding), TLS ≥ 1.2 (`--tls-cert`/`--tls-key`), and mandatory auth + TLS (or explicit `--allow-insecure-http`) for `--allow-remote`.
+- **Local Web Console & Product HTTP API v1 (`o2cloud serve web`):** loopback-only WCAG 2.2 AA console with all 6 views (Conectar, Archivos, Almacenamiento, Trabajos y conflictos, Compartidos y papelera, Preferencias y diagnóstico), OpenAPI 3.1 (`/api/v1/openapi.json`), zero-`innerHTML` DOM, per-response CSP nonces (no `'unsafe-inline'`), strict `Host`/`Origin`/`Sec-Fetch-Site` anti-DNS-rebinding, and `verify=true` enforcement on `POST /api/v1/session/import`.
+- **Per-user daemon & desktop controller (`o2cloud daemon`, `o2cloud desktop`):** single-instance OS lock, hardened user-only (`0700`/`0600`) versioned Unix socket IPC (`XDG_RUNTIME_DIR`, `lstat`/`S_ISSOCK`/`umask`), hardened opt-in OS autostart descriptors, and synchronized menu-bar/tray + desktop recovery workflows.
+- **Least-privilege `stdio` MCP server (`o2cloud mcp`):** read-only remote inspection by default; local disk tools are disabled unless `--allow-local-root <dir>` is passed; independent opt-in flags for writes (`--allow-write`), deletes (`--allow-delete`), public shares (`--allow-share`), signed URLs (`--allow-signed-urls`), and local read/write (`--allow-local-read`/`--allow-local-write`); `confirm: true` on permanent delete; bounded Range-streaming `o2cloud_read_text`; strict JSON Schema validation (rejecting non-nullable `null`); `isError` batch propagation; and allow-listed DTOs.
+- **Bilingual CLI UX (`es`/`en` via `O2CLOUD_LANG`)** with ANSI/markup-sanitized human errors on `stderr` and machine JSON strictly on `stdout`.
 
 ## Install
 
@@ -101,10 +103,12 @@ alone returns 401. Login is federated OpenID Connect via Mi O2 (`t3.o2online.es/
 o2cloud login
 ```
 
-A real browser window opens at the O2 login page; **you** complete the login (DNI/password + SMS —
-the CLI never types your password nor reads the OTP). When login finishes, the CLI reads the cookies
-(including the httpOnly `JSESSIONID`) from the browser and stores them in the OS keyring. On expiry,
-run `o2cloud login` again. Flags: `--timeout <s>`, `--headless` (for tests only — cannot pass SMS).
+A real browser window opens at the O2 login page (HTTPS only); **you** complete the login
+(DNI/password + SMS — the CLI never types your password nor reads the OTP). When login finishes, the
+CLI reads the cookies (including the httpOnly `JSESSIONID`) from the browser and stores them in the
+OS keyring (with `--verify`, the session is validated in memory before persisting). On expiry, run
+`o2cloud login` again. Flags: `--timeout <s>`, `--verify`, `--headless` (for tests only — cannot
+pass SMS).
 
 Requires the `browser` extra (see Install). Why not a fully silent OAuth refresh? See
 [`docs/apk-analysis.md`](docs/apk-analysis.md).
@@ -112,8 +116,9 @@ Requires the `browser` extra (see Install). Why not a fully silent OAuth refresh
 ### Manual cookie import (fallback, no Playwright)
 
 Log in at `cloud.o2online.es`, then in DevTools open **Network**, filter `sapi`, pick any request,
-**right-click → Copy → Copy as cURL**, and pipe the `-b` cookie value via `stdin` (validated
-before overwriting any existing keyring session when `--verify` is passed):
+**right-click → Copy → Copy as cURL**, and pipe the `-b` cookie value via `stdin` (validated in
+memory before overwriting any existing keyring session when `--verify` is passed; passing a literal
+cookie value via `argv` emits a `stderr` warning):
 
 **macOS / Linux (Bash / Zsh):**
 
@@ -139,8 +144,10 @@ o2cloud ls / --limit 20
 Agents can also inject `O2CLOUD_COOKIE` and `O2CLOUD_TOKEN` directly (see
 [`docs/agent-usage.md`](docs/agent-usage.md)).
 
-No credentials are ever stored in files or in this repository. Secrets live only in the OS keyring or
-in `O2CLOUD_*` environment variables.
+No credentials are ever stored in files or in this repository. Secrets live only in the OS keyring
+(scoped by profile, origin, and account) or in `O2CLOUD_*` environment variables. Note that
+`o2cloud logout` clears local credentials and `session.json` only — it cannot revoke an active
+`JSESSIONID` on O2's server (see [`SECURITY.md`](SECURITY.md)).
 
 ## Usage
 
@@ -161,7 +168,7 @@ command never prompts. Global options are accepted before **or** after the comma
 
 | Command | Purpose |
 | --- | --- |
-| `login` / `logout` / `whoami` / `doctor` | authenticate (`--import-cookie -` via stdin, `--verify`), clear session, show identity, run health diagnostics (`--offline`) |
+| `login` / `logout` / `whoami` / `doctor` | authenticate (`--import-cookie -` via stdin, `--verify` validates before persisting), clear local session, show identity, run health diagnostics (`--offline`) |
 | `account` / `quota` | storage usage (`--counts` for per-type item counts) and plan details |
 | `ls [remote]` / `tree [remote]` | list a folder (`--sort`, `--reverse`, `--type`, `--min-size`/`--max-size`, `--cache`, `--limit`/`--cursor`) / recursive listing (`--max-depth/-L`, `--type`, `--no-detail`) |
 | `stat <remote>` / `du [remote]` / `cat <remote>` / `url <remote>` | file/folder metadata / recursive usage breakdown (`--cache`) / stream raw bytes to stdout / print signed download URL |
@@ -179,10 +186,10 @@ command never prompts. Global options are accepted before **or** after the comma
 | `jobs list/show/pause/cancel/retry/resolve/restore-dry-run` | inspect & manage durable jobs, resolve conflicts, retry unfinished items, simulate inventory restore |
 | `index refresh/status/clear/search/du/dedupe/export` | per-profile SQLite WAL metadata cache & portable non-secret inventory export |
 | `tui [remote]` | portable Rich explorer (`--cache`, `--read-only`, `--sort`, `--download-dir`, `--snapshot`, `--plain`, `--width`) |
-| `serve webdav` / `serve web` | streaming RFC 4918 WebDAV bridge (`--read-only`, `--max-body-size`, `--allow-remote`) / loopback-only local Web Console & Product API v1 (`/api/v1/openapi.json`) |
-| `daemon start/status/pause/resume/stop/autostart` | per-user background coordinator with single-instance lock, `0600` local IPC, and opt-in autostart |
+| `serve webdav` / `serve web` | streaming RFC 4918 WebDAV bridge (`--read-only`, `--max-body-size`, `--tls-cert`/`--tls-key`, `--allow-remote`, `--allow-insecure-http`, `O2CLOUD_WEBDAV_PASSWORD`) / loopback-only local Web Console & Product API v1 (nonce CSP, anti-DNS-rebinding, `/api/v1/openapi.json`) |
+| `daemon start/status/pause/resume/stop/autostart` | per-user background coordinator with single-instance lock, hardened `0700`/`0600` local IPC, and opt-in autostart |
 | `desktop [--status]` | desktop window & synchronized menu-bar/tray controller |
-| `mcp` | native JSON-RPC 2.0 `stdio` MCP server (read-only by default; `--allow-write`, `--allow-delete`, `--allow-local-root`, `--list-tools`) |
+| `mcp` | least-privilege JSON-RPC 2.0 `stdio` MCP server (read-only remote by default; `--allow-write`, `--allow-delete`, `--allow-share`, `--allow-signed-urls`, `--allow-local-root`, `--allow-local-read`/`--allow-local-write`, `--list-tools`) |
 | `config get/set/unset/profiles` | manage local non-secret config and profiles |
 
 ## Using it from an agent or script
@@ -217,22 +224,35 @@ outcome's code; a mixed batch → any hard `failed` ⇒ 8, else any `conflict` �
 
 ## Configuration and secrets
 
-- **Non-secret config** (base URL, user-agent, OIDC parameters, defaults) lives in a TOML file under
-  the platform config directory, namespaced per profile. Override the location with
-  `O2CLOUD_CONFIG_DIR`. Every `O2CLOUD_*` environment variable overrides the corresponding config key.
-- **Secrets** live only in the OS keyring (service `o2cloud:<profile>`) or in the environment:
-  `O2CLOUD_USERNAME`, `O2CLOUD_PASSWORD`, `O2CLOUD_TOKEN`, `O2CLOUD_COOKIE`. They are **never** written
-  to files. See [`.env.example`](.env.example).
-- **Profiles.** `--profile <name>` (default `default`) namespaces config, keyring entries, session
-  metadata, and sync manifests by `(profile, base_url)` to prevent wrong-account credential reuse.
+- **Non-secret config & private state:** non-secret settings (HTTPS base URLs, user-agent, OIDC
+  parameters, defaults) live in a TOML file under the platform config directory, namespaced per
+  profile. Override the location with `O2CLOUD_CONFIG_DIR`. Every `O2CLOUD_*` environment variable
+  overrides the corresponding config key. Config files, `session.json`, SQLite `index.db`, sync
+  manifests/journals/trash, and daemon state are written atomically with user-only permissions
+  (`0700` dirs / `0600` files).
+- **Secrets:** credentials live only in the OS keyring (service `o2cloud:<profile>`, scoped by
+  origin and account without silent cross-origin fallback) or in the environment:
+  `O2CLOUD_USERNAME`, `O2CLOUD_PASSWORD`, `O2CLOUD_TOKEN`, `O2CLOUD_COOKIE`, and
+  `O2CLOUD_WEBDAV_PASSWORD`. They are **never** written to files. Passing secrets via `argv`
+  (`--import-cookie <value>`, `--auth-password`) prints a `stderr` warning — prefer
+  `--import-cookie -` and `O2CLOUD_WEBDAV_PASSWORD`. See [`.env.example`](.env.example).
+- **Profiles, HTTPS & SSRF:** `--profile <name>` (default `default`, eagerly validated) namespaces
+  config, keyring entries, `session.json`, SQLite index, and sync manifests by
+  `(profile, base_url, account_id)` to prevent cross-account or cross-origin credential reuse.
+  Configured endpoints must use `https://`, session cookies are marked `secure=True`, download URLs
+  block private/loopback/link-local/off-origin SSRF targets, and redirects are capped at 3 hops
+  without HTTP downgrade or cross-host `Cookie` forwarding.
+- **Local-only logout:** `o2cloud logout` clears scoped and legacy keyring entries plus
+  `session.json`, but does not revoke the remote `JSESSIONID` on O2's server (see
+  [`SECURITY.md`](SECURITY.md)).
 
 ## Development
 
 ```bash
-uv pip install -e ".[dev]"
-uv run ruff check .            # lint
+uv sync --frozen --extra dev   # or: uv pip install -e ".[dev]"
+uv run ruff check .            # lint + Bandit ("S") security rules
 uv run ruff format --check .   # formatting
-uv run mypy src                # type-check
+uv run mypy src                # strict type-check
 uv run pytest -q               # tests
 ```
 
@@ -241,8 +261,9 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full development workflow, and
 
 ## Documentation
 
-- [`docs/roadmap.md`](docs/roadmap.md) — implemented capability matrix and prioritized roadmap (`P0`–`P12`).
+- [`docs/roadmap.md`](docs/roadmap.md) — implemented capability matrix and prioritized roadmap (`P0`–`P12`, `P0-01`–`P2-03`, `SEC-01`–`SEC-22`).
 - [`docs/auditoria-producto.md`](docs/auditoria-producto.md) — product, platform, API, CLI, MCP, and UX audit with implementation criteria (Spanish).
+- [`docs/auditoria-seguridad.md`](docs/auditoria-seguridad.md) — security audit and full `SEC-01`–`SEC-22` remediation ledger (Spanish).
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — architecture and design.
 - [`docs/api-reference.md`](docs/api-reference.md) — the observed SAPI contract (confirmed vs best-effort).
 - [`docs/apk-analysis.md`](docs/apk-analysis.md) — Android app analysis and headless-feasibility verdict.

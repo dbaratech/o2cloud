@@ -15,7 +15,7 @@ CLI and MCP server:
 
 from __future__ import annotations
 
-import io
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from types import TracebackType
@@ -34,11 +34,12 @@ from .errors import (
     ServerError,
     UsageError,
 )
-from .index import MetadataIndex
+from .index import build_metadata_index
 from .jobs import JobStore
 from .output import BatchItem, parse_size
-from .secrets import SecretStore, normalize_profile
+from .secrets import SecretStore, build_secret_store, normalize_profile
 from .service import ConflictPolicy, O2CloudService
+from .session import load_session, verify_session_scope
 from .sync import (
     ConflictResolution,
     SyncDirection,
@@ -48,6 +49,63 @@ from .sync import (
 )
 
 MAX_READ_TEXT_BYTES = 1024 * 1024  # 1 MiB hard cap for bounded text previews
+_CR_TOTAL_RE = re.compile(r"^bytes\s+(?:\d+-\d+|\*)/(\d+)$", re.IGNORECASE)
+
+
+def read_bounded_text(
+    service: O2CloudService,
+    remote: str,
+    *,
+    max_bytes: int = 65536,
+    encoding: str = "utf-8",
+) -> dict[str, Any]:
+    """Stream at most *max_bytes* (+1 for truncation check) using HTTP ``Range`` without OOM."""
+    if max_bytes < 1 or max_bytes > MAX_READ_TEXT_BYTES:
+        raise UsageError(f"max_bytes must be between 1 and {MAX_READ_TEXT_BYTES}")
+    info = service.stat(remote)
+    if info.mediatype == "folder":
+        raise UsageError(f"{remote} is a folder, not a file")
+    dl = service.download_url(remote)
+    read_limit = max_bytes + 1
+    buf = bytearray()
+    total_bytes: int | None = info.size
+    with service._client.open_download_stream(
+        str(dl["url"]),
+        range_header=f"bytes=0-{max_bytes}",
+        chunk_size=min(65536, read_limit),
+    ) as (status, hdrs, chunks):
+        if status == 416:
+            total_bytes = 0
+        else:
+            cr = hdrs.get("content-range", "")
+            cr_match = _CR_TOTAL_RE.match(cr.strip()) if cr else None
+            if cr_match:
+                total_bytes = int(cr_match.group(1))
+            elif status == 200 and hdrs.get("content-length", "").isdigit():
+                total_bytes = int(hdrs["content-length"])
+            for chunk in chunks:
+                need = read_limit - len(buf)
+                if need <= 0:
+                    break
+                buf.extend(chunk[:need])
+                if len(buf) >= read_limit:
+                    break
+    truncated = len(buf) > max_bytes or (total_bytes is not None and total_bytes > max_bytes)
+    snippet = bytes(buf[:max_bytes])
+    if b"\x00" in snippet:
+        raise UsageError(
+            f"{remote} appears to be a binary file (contains NUL bytes); use download instead"
+        )
+    text = snippet.decode(encoding, errors="replace")
+    return {
+        "id": dl["id"],
+        "name": dl.get("name"),
+        "size": total_bytes if total_bytes is not None else len(snippet),
+        "returned_bytes": len(snippet),
+        "truncated": truncated,
+        "encoding": encoding,
+        "text": text,
+    }
 
 
 def parse_conflict_policy(raw: str | ConflictPolicy | None) -> ConflictPolicy:
@@ -82,7 +140,11 @@ class O2CloudClient:
     ) -> None:
         self.profile = normalize_profile(profile)
         self.config = config if config is not None else load_config(self.profile)
-        self.secrets = secrets if secrets is not None else SecretStore(self.profile)
+        self.secrets = (
+            secrets if secrets is not None else build_secret_store(self.profile, self.config)
+        )
+        if service is None and not self.secrets.is_env_injected:
+            verify_session_scope(load_session(self.profile), expected_base_url=self.config.base_url)
         self._owns_service = service is None
         self.service = service if service is not None else O2CloudService(self.config, self.secrets)
         if bwlimit is not None:
@@ -108,7 +170,7 @@ class O2CloudClient:
 
     # --- account & diagnostics --------------------------------------------
     def whoami(self) -> dict[str, Any]:
-        return self.service.whoami().model_dump(mode="json", by_alias=True)
+        return self.service.whoami().to_public_dict()
 
     def account(self) -> dict[str, Any]:
         acct = self.service.account()
@@ -117,8 +179,8 @@ class O2CloudClient:
         except O2CloudError:
             plans = []
         return {
-            "account": acct.model_dump(mode="json", by_alias=True),
-            "plans": [p.model_dump(mode="json") for p in plans],
+            "account": acct.to_public_dict(),
+            "plans": [p.to_public_dict() for p in plans],
         }
 
     def quota(self, *, counts: bool = False) -> dict[str, Any]:
@@ -159,7 +221,7 @@ class O2CloudClient:
         min_b = parse_size(min_size) if isinstance(min_size, str) else min_size
         max_b = parse_size(max_size) if isinstance(max_size, str) else max_size
         if cache:
-            page = MetadataIndex(self.profile).list_dir_page(
+            page = build_metadata_index(self.profile, self.config).list_dir_page(
                 remote,
                 limit=limit,
                 cursor=cursor,
@@ -250,7 +312,9 @@ class O2CloudClient:
     ) -> dict[str, Any]:
         if cache:
             return (
-                MetadataIndex(self.profile).du(remote, max_depth=max_depth).model_dump(mode="json")
+                build_metadata_index(self.profile, self.config)
+                .du(remote, max_depth=max_depth)
+                .model_dump(mode="json")
             )
         return self.service.du(remote, max_depth=max_depth).model_dump(mode="json")
 
@@ -268,7 +332,7 @@ class O2CloudClient:
         min_b = parse_size(min_size) if isinstance(min_size, str) else min_size
         max_b = parse_size(max_size) if isinstance(max_size, str) else max_size
         if cache:
-            items = MetadataIndex(self.profile).search(
+            items = build_metadata_index(self.profile, self.config).search(
                 query,
                 folder=folder,
                 mediatype=mediatype,
@@ -299,31 +363,7 @@ class O2CloudClient:
         encoding: str = "utf-8",
     ) -> dict[str, Any]:
         """Bounded UTF-8 text preview of a remote file (rejects binary & oversized reads)."""
-        if max_bytes < 1 or max_bytes > MAX_READ_TEXT_BYTES:
-            raise UsageError(f"max_bytes must be between 1 and {MAX_READ_TEXT_BYTES}")
-        info = self.service.stat(remote)
-        if info.mediatype == "folder":
-            raise UsageError(f"{remote} is a folder, not a file")
-        buf = io.BytesIO()
-        dl = self.service.download_url(remote)
-        total_bytes = self.service._client.stream_download_to(str(dl["url"]), buf)
-        raw = buf.getvalue()
-        truncated = len(raw) > max_bytes
-        snippet = raw[:max_bytes]
-        if b"\x00" in snippet:
-            raise UsageError(
-                f"{remote} appears to be a binary file (contains NUL bytes); use download instead"
-            )
-        text = snippet.decode(encoding, errors="replace")
-        return {
-            "id": dl["id"],
-            "name": dl.get("name"),
-            "size": total_bytes,
-            "returned_bytes": len(snippet),
-            "truncated": truncated,
-            "encoding": encoding,
-            "text": text,
-        }
+        return read_bounded_text(self.service, remote, max_bytes=max_bytes, encoding=encoding)
 
     def verify(
         self,
@@ -416,15 +456,15 @@ class O2CloudClient:
 
     # --- index & sync -----------------------------------------------------
     def index_refresh(self, remote: str = "/") -> dict[str, Any]:
-        return MetadataIndex(self.profile).refresh(self.service, remote)
+        return build_metadata_index(self.profile, self.config).refresh(self.service, remote)
 
     def index_status(self) -> dict[str, Any]:
-        return MetadataIndex(self.profile).status()
+        return build_metadata_index(self.profile, self.config).status()
 
     def index_coverage(
         self, remote: str = "/", *, max_age_s: float | None = None
     ) -> dict[str, Any]:
-        return MetadataIndex(self.profile).coverage(remote, max_age_s=max_age_s)
+        return build_metadata_index(self.profile, self.config).coverage(remote, max_age_s=max_age_s)
 
     def sync_status(self, local: Path | str, remote: str) -> dict[str, Any]:
         return sync_status(Path(local), remote, profile=self.profile)

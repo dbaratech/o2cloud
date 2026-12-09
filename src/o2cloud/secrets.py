@@ -26,11 +26,15 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from typing import TYPE_CHECKING
 
 import keyring
 from keyring.errors import PasswordDeleteError
 
 from .errors import UsageError
+
+if TYPE_CHECKING:
+    from .config import AppConfig
 
 _SERVICE_PREFIX = "o2cloud"
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -104,8 +108,31 @@ class SecretStore:
         val = keyring.get_password(self.service, key)
         if val is not None:
             return val
-        # Non-destructive read fallback from legacy profile-only service when origin-scoped.
+        # Non-destructive read fallback from legacy/origin-only service ONLY when
+        # session metadata does not contradict the requested origin or account.
         if self.origin or self.account_id:
+            from .session import load_session
+
+            meta = load_session(self.profile)
+            if meta is not None:
+                if (
+                    self.origin
+                    and meta.base_url
+                    and meta.base_url.rstrip("/").lower() != self.origin
+                ):
+                    return None
+                if (
+                    self.account_id
+                    and meta.account_id
+                    and meta.account_id.strip() != self.account_id
+                ):
+                    return None
+            if self.origin and self.account_id:
+                origin_val = keyring.get_password(
+                    service_name(self.profile, origin=self.origin), key
+                )
+                if origin_val is not None:
+                    return origin_val
             return keyring.get_password(service_name(self.profile), key)
         return None
 
@@ -149,4 +176,64 @@ class SecretStore:
             self.delete(key)
 
 
-__all__ = ["SecretStore", "normalize_profile", "service_name"]
+def build_secret_store(
+    profile: str,
+    config: AppConfig,
+    *,
+    account_id: str | None = None,
+) -> SecretStore:
+    """Build an origin/account-scoped :class:`SecretStore` for *profile* and *config*."""
+    from .session import load_session
+
+    norm = normalize_profile(profile)
+    eff_origin = config.base_url.rstrip("/").lower()
+    eff_acct = account_id.strip() if account_id else None
+    if eff_acct is None:
+        meta = load_session(norm)
+        if (
+            meta is not None
+            and meta.account_id
+            and (not meta.base_url or meta.base_url.rstrip("/").lower() == eff_origin)
+        ):
+            eff_acct = meta.account_id.strip() or None
+    return SecretStore(norm, origin=config.base_url, account_id=eff_acct)
+
+
+def clear_all_profile_secrets(
+    profile: str,
+    *,
+    origin: str | None = None,
+    account_id: str | None = None,
+) -> None:
+    """Remove both origin/account-scoped and legacy keyring secrets for *profile*."""
+    from .session import load_session
+
+    norm = normalize_profile(profile)
+    meta = load_session(norm)
+    scopes: list[tuple[str | None, str | None]] = [(None, None)]
+    if origin:
+        scopes.append((origin, None))
+        if account_id:
+            scopes.append((origin, account_id))
+    if meta is not None:
+        if meta.base_url:
+            scopes.append((meta.base_url, None))
+            if meta.account_id:
+                scopes.append((meta.base_url, meta.account_id))
+        if origin and meta.account_id:
+            scopes.append((origin, meta.account_id))
+    seen: set[str] = set()
+    for orig, acct in scopes:
+        store = SecretStore(norm, origin=orig, account_id=acct)
+        if store.service not in seen:
+            seen.add(store.service)
+            store.clear()
+
+
+__all__ = [
+    "SecretStore",
+    "build_secret_store",
+    "clear_all_profile_secrets",
+    "normalize_profile",
+    "service_name",
+]

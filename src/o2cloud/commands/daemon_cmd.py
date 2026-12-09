@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import time
 from pathlib import Path
@@ -106,8 +107,8 @@ def daemon_status(
                 ),
             )
             return
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("daemon status IPC probe failed: %s", exc)
     # Redact ipc_token if returning fallback snapshot!
     safe = {k: v for k, v in st.items() if k != "ipc_token"}
     safe["running"] = False
@@ -210,7 +211,11 @@ def daemon_autostart(
             state, "daemon autostart", UsageError("pass exactly one of --enable or --disable")
         )
         return
-    res = set_autostart_enabled(state.profile, enabled=enable, target_dir=target_dir)
+    try:
+        res = set_autostart_enabled(state.profile, enabled=enable, target_dir=target_dir)
+    except O2CloudError as exc:
+        emit_fail(state, "daemon autostart", exc)
+        return
     human = (
         f"autostart enabled ({res['platform']}): {res['path']}"
         if res["enabled"]

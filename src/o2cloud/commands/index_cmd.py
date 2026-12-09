@@ -7,7 +7,7 @@ from pathlib import Path
 import typer
 
 from ..errors import O2CloudError
-from ..index import MetadataIndex
+from ..index import MetadataIndex, build_metadata_index
 from ..output import format_bytes, parse_size
 from ..state import AppState, emit_fail, emit_ok
 from ._options import JSON_OPT, PROFILE_OPT, QUIET_OPT, VERBOSE_OPT, resolve_state
@@ -40,7 +40,7 @@ def index_refresh(
 ) -> None:
     """Crawl O2 Cloud metadata and persist it to the local SQLite WAL index."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
-    idx = MetadataIndex(state.profile)
+    idx = build_metadata_index(state.profile, state.config)
     run(
         state,
         "index refresh",
@@ -62,7 +62,11 @@ def index_status(
 ) -> None:
     """Show local SQLite index status without contacting the server."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
-    info = MetadataIndex(state.profile).status()
+    try:
+        info = build_metadata_index(state.profile, state.config).status()
+    except O2CloudError as exc:
+        emit_fail(state, "index status", exc)
+        return
     status_label = "initialized" if info["initialized"] else "not initialized"
     human = (
         f"index: {info['db_path']} ({status_label})\n"
@@ -117,8 +121,9 @@ def index_search(
     min_b = _size_opt(state, "search", min_size)
     max_b = _size_opt(state, "search", max_size)
     try:
+        idx = build_metadata_index(state.profile, state.config)
         if limit is not None or cursor is not None:
-            page = MetadataIndex(state.profile).search_page(
+            page = idx.search_page(
                 query,
                 folder=in_folder,
                 mediatype=item_type,
@@ -130,7 +135,7 @@ def index_search(
             )
             emit_ok(state, "search", page.to_dict(item_serializer=lambda i: i.to_public_dict()))
             return
-        items = MetadataIndex(state.profile).search(
+        items = idx.search(
             query,
             folder=in_folder,
             mediatype=item_type,
@@ -159,7 +164,7 @@ def index_du(
     """Summarize storage usage from the local SQLite index offline."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     try:
-        usage = MetadataIndex(state.profile).du(remote, max_depth=max_depth)
+        usage = build_metadata_index(state.profile, state.config).du(remote, max_depth=max_depth)
     except O2CloudError as exc:
         emit_fail(state, "du", exc)
         return
@@ -186,7 +191,7 @@ def index_dedupe(
     min_b = _size_opt(state, "dedupe", min_size)
     max_b = _size_opt(state, "dedupe", max_size)
     try:
-        report = MetadataIndex(state.profile).dedupe(
+        report = build_metadata_index(state.profile, state.config).dedupe(
             remote, by=by, keep=keep, min_size=min_b, max_size=max_b
         )
     except O2CloudError as exc:
@@ -208,7 +213,9 @@ def index_export(
     """Export a portable non-secret inventory snapshot from the local index."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     try:
-        res = MetadataIndex(state.profile).export_inventory(output, remote=remote)
+        res = build_metadata_index(state.profile, state.config).export_inventory(
+            output, remote=remote
+        )
     except O2CloudError as exc:
         emit_fail(state, "index export", exc)
         return

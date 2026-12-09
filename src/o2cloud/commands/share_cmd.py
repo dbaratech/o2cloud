@@ -44,7 +44,7 @@ def share_create(
                     link = svc.share.create(
                         folder_id, expires_at=expires, description=description, is_folder=True
                     )
-                    return link.model_dump(mode="json")
+                    return link.to_public_dict()
             item = svc.resolver.resolve_item(remote)
             link = svc.share.create(
                 item.id, expires_at=expires, description=description, is_folder=False
@@ -60,7 +60,7 @@ def share_create(
                 item_ids.append(svc.resolver.resolve_item(r).id)
             link = svc.share.create_media_set(item_ids, expires_at=expires, description=description)
 
-        payload = link.model_dump(mode="json")
+        payload = link.to_public_dict()
         if link.expiry_status == "update_failed":
             payload["revoke_hint"] = f"o2cloud share revoke {link.id}"
             raise PartialBatchError(
@@ -102,7 +102,7 @@ def share_list(
     run(
         state,
         "share",
-        lambda svc: [s.model_dump(mode="json") for s in svc.share.list(kind=item_type)],
+        lambda svc: [s.to_public_dict() for s in svc.share.list(kind=item_type)],
     )
 
 

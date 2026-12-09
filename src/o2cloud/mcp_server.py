@@ -26,18 +26,21 @@ from typing import IO, Any, Literal
 
 from . import __version__
 from .commands.doctor_cmd import run_doctor
+from .config import AppConfig, load_config
 from .errors import O2CloudError, UsageError
-from .index import MetadataIndex
+from .index import build_metadata_index
 from .jobs import VALID_JOB_STATES, JobStore
+from .logging import redact
 from .output import parse_size
 from .paths import normalize_remote
-from .secrets import SecretStore
+from .secrets import build_secret_store, normalize_profile
 from .service import ConflictPolicy, O2CloudService
 from .sync import ConflictResolution, SyncDirection, SyncEngine, sync_status
 
 PermissionTier = Literal["read", "write", "delete"]
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+MAX_STDIO_LINE_BYTES = 1024 * 1024  # 1 MiB cap per JSON-RPC stdio line
 
 
 @dataclass(frozen=True)
@@ -449,11 +452,15 @@ ALL_TOOLS: tuple[McpToolSpec, ...] = (
     McpToolSpec(
         name="o2cloud_rm",
         tier="delete",
-        description="Delete a remote file or folder (soft-delete to trash by default).",
+        description=(
+            "Delete a remote file or folder (soft-delete to trash by default; "
+            "permanent=true requires confirm=true)."
+        ),
         input_schema=_obj_schema(
             {
                 "remote": {"type": "string"},
                 "permanent": {"type": "boolean", "default": False},
+                "confirm": {"type": "boolean", "default": False},
             },
             required=["remote"],
         ),
@@ -535,9 +542,13 @@ def _validate_tool_arguments(schema: dict[str, Any], arguments: dict[str, Any]) 
             raise UsageError(f"unexpected argument(s): {', '.join(extra)}")
 
     for key, val in arguments.items():
-        if val is None or key not in props:
+        if key not in props:
             continue
         spec = props[key]
+        if val is None:
+            if spec.get("nullable") is True:
+                continue
+            raise UsageError(f"argument {key!r} must not be null")
         expected = spec.get("type")
         if expected == "string" and not isinstance(val, str):
             raise UsageError(f"argument {key!r} must be a string")
@@ -579,15 +590,18 @@ class McpServer:
         service_factory: Callable[[], O2CloudService],
         *,
         profile: str = "default",
+        config: AppConfig | None = None,
         allow_write: bool = False,
         allow_delete: bool = False,
         allowed_local_roots: Sequence[Path] | None = None,
         allow_local_read: bool | None = None,
         allow_local_write: bool | None = None,
-        allow_share: bool | None = None,
+        allow_share: bool = False,
+        allow_signed_urls: bool = False,
     ) -> None:
         self._service_factory = service_factory
-        self.profile = profile
+        self.profile = normalize_profile(profile)
+        self._config = config
         self.allow_write = allow_write
         self.allow_delete = allow_delete
         self.allowed_local_roots: tuple[Path, ...] | None = (
@@ -595,12 +609,23 @@ class McpServer:
             if allowed_local_roots is not None
             else None
         )
-        self.allow_local_read = True if allow_local_read is None else allow_local_read
-        self.allow_local_write = allow_write if allow_local_write is None else allow_local_write
-        self.allow_share = allow_write if allow_share is None else allow_share
+        self.allow_local_read = (
+            (self.allowed_local_roots is not None) if allow_local_read is None else allow_local_read
+        )
+        self.allow_local_write = (
+            (allow_write and self.allowed_local_roots is not None)
+            if allow_local_write is None
+            else allow_local_write
+        )
+        self.allow_share = bool(allow_share)
+        self.allow_signed_urls = bool(allow_signed_urls)
         self._protocol_version: str = _SUPPORTED_PROTOCOL_VERSIONS[0]
 
     def _is_allowed(self, tier: PermissionTier, tool_name: str = "") -> bool:
+        if tool_name == "o2cloud_url":
+            return self.allow_signed_urls
+        if tool_name == "o2cloud_share_create":
+            return self.allow_share
         if (
             tool_name in ("o2cloud_verify", "o2cloud_sync_status", "o2cloud_sync_plan")
             and not self.allow_local_read
@@ -610,13 +635,27 @@ class McpServer:
             return False
         if tool_name == "o2cloud_download" and not (self.allow_write and self.allow_local_write):
             return False
-        if tool_name == "o2cloud_share_create" and not self.allow_share:
-            return False
         if tier == "read":
             return True
         if tier == "write":
             return self.allow_write
         return self.allow_delete
+
+    @staticmethod
+    def _required_flag_for_tool(tool_name: str, tier: PermissionTier) -> str:
+        if tool_name == "o2cloud_url":
+            return "--allow-signed-urls"
+        if tool_name == "o2cloud_share_create":
+            return "--allow-share"
+        if tool_name in ("o2cloud_verify", "o2cloud_sync_status", "o2cloud_sync_plan"):
+            return "--allow-local-root"
+        if tool_name == "o2cloud_upload":
+            return "--allow-write --allow-local-root"
+        if tool_name == "o2cloud_download":
+            return "--allow-write --allow-local-root"
+        if tier == "write":
+            return "--allow-write"
+        return "--allow-delete"
 
     def _check_local_path_allowed(self, path: Path, *, action: str) -> None:
         """Confine local filesystem tools to configured ``allowed_local_roots`` (P0-05)."""
@@ -705,7 +744,7 @@ class McpServer:
             except KeyError:
                 return _rpc_error(msg_id, -32002, f"unknown resource uri: {uri}")
             except O2CloudError as exc:
-                return _rpc_error(msg_id, -32000, exc.message, data=exc.to_error_dict())
+                return _rpc_error(msg_id, -32000, redact(exc.message), data=exc.to_error_dict())
             return _rpc_result(
                 msg_id,
                 {
@@ -727,12 +766,12 @@ class McpServer:
         if spec is None:
             return _tool_error({"code": "not_found", "message": f"unknown tool: {name}"})
         if not self._is_allowed(spec.tier, spec.name):
-            flag = "--allow-write" if spec.tier == "write" else "--allow-delete"
+            flag = self._required_flag_for_tool(spec.name, spec.tier)
             return _tool_error(
                 {
                     "code": "permission_denied",
                     "message": (
-                        f"tool '{name}' requires {spec.tier} permission "
+                        f"tool '{name}' is disabled in current MCP configuration "
                         f"(restart 'o2cloud mcp' with {flag})"
                     ),
                 }
@@ -752,7 +791,7 @@ class McpServer:
         except O2CloudError as exc:
             return _tool_error(exc.to_error_dict())
         except (KeyError, TypeError, ValueError) as exc:
-            return _tool_error({"code": "usage", "message": f"invalid arguments: {exc}"})
+            return _tool_error({"code": "usage", "message": redact(f"invalid arguments: {exc}")})
 
         # Propagate batch failures/conflicts as isError=True while keeping full per-item data.
         is_error = False
@@ -771,9 +810,12 @@ class McpServer:
             reply["structuredContent"] = result if isinstance(result, dict) else {"items": result}
         return reply
 
+    def _effective_config(self) -> AppConfig:
+        return self._config if self._config is not None else load_config(self.profile)
+
     def _try_execute_offline_tool(self, name: str, args: dict[str, Any]) -> Any | None:
         if name == "o2cloud_index_status":
-            idx = MetadataIndex(self.profile)
+            idx = build_metadata_index(self.profile, self._effective_config())
             st = idx.status()
             if args.get("remote") is not None:
                 st["coverage"] = idx.coverage(
@@ -801,7 +843,7 @@ class McpServer:
             return out
         if not args.get("cache"):
             return None
-        idx = MetadataIndex(self.profile)
+        idx = build_metadata_index(self.profile, self._effective_config())
         if name == "o2cloud_ls":
             min_b = parse_size(str(args["min_size"])) if args.get("min_size") else None
             max_b = parse_size(str(args["max_size"])) if args.get("max_size") else None
@@ -877,14 +919,14 @@ class McpServer:
             if uri == "o2cloud://root":
                 return [i.to_public_dict() for i in svc.list_dir("/", detail=True)]
             if uri == "o2cloud://labels":
-                return [lbl.model_dump(mode="json") for lbl in svc.list_labels()]
+                return [lbl.to_public_dict() for lbl in svc.list_labels()]
             raise KeyError(uri)
         finally:
             svc.close()
 
     def _execute_tool(self, svc: O2CloudService, name: str, args: dict[str, Any]) -> Any:
         if name == "o2cloud_whoami":
-            return svc.whoami().model_dump(mode="json", by_alias=True)
+            return svc.whoami().to_public_dict()
         if name == "o2cloud_account":
             acct = svc.account()
             try:
@@ -892,8 +934,8 @@ class McpServer:
             except O2CloudError:
                 plans = []
             return {
-                "account": acct.model_dump(mode="json", by_alias=True),
-                "plans": [p.model_dump(mode="json") for p in plans],
+                "account": acct.to_public_dict(),
+                "plans": [p.to_public_dict() for p in plans],
             }
         if name == "o2cloud_quota":
             payload: dict[str, Any] = svc.storage_quota().model_dump(mode="json")
@@ -982,34 +1024,17 @@ class McpServer:
             )
         if name == "o2cloud_labels":
             return [
-                lbl.model_dump(mode="json")
+                lbl.to_public_dict()
                 for lbl in svc.list_labels(shared_items=bool(args.get("shared_items", True)))
             ]
         if name == "o2cloud_url":
             return svc.download_url(str(args["remote"]))
         if name == "o2cloud_read_text":
-            import io as _io
+            from .sdk import read_bounded_text
 
             max_bytes = int(args.get("max_bytes", 65536))
             remote = str(args["remote"])
-            info = svc.stat(remote)
-            if info.mediatype == "folder":
-                raise UsageError(f"{remote} is a folder, not a file")
-            dl = svc.download_url(remote)
-            buf = _io.BytesIO()
-            total = svc._client.stream_download_to(str(dl["url"]), buf)
-            raw = buf.getvalue()
-            snippet = raw[:max_bytes]
-            if b"\x00" in snippet:
-                raise UsageError(f"{remote} appears to be a binary file; use download instead")
-            return {
-                "id": dl["id"],
-                "name": dl.get("name"),
-                "size": total,
-                "returned_bytes": len(snippet),
-                "truncated": len(raw) > max_bytes,
-                "text": snippet.decode("utf-8", errors="replace"),
-            }
+            return read_bounded_text(svc, remote, max_bytes=max_bytes)
         if name == "o2cloud_sync_plan":
             local_p = Path(str(args["local"]))
             self._check_local_path_allowed(local_p, action=name)
@@ -1042,7 +1067,7 @@ class McpServer:
                 verify_content=bool(args.get("verify_content", False)),
             )
         if name == "o2cloud_share_list":
-            return [s.model_dump(mode="json") for s in svc.share.list(kind=args.get("type"))]
+            return [s.to_public_dict() for s in svc.share.list(kind=args.get("type"))]
         if name == "o2cloud_trash_ls":
             entries = svc.trash.list()
             kind_filter = args.get("type")
@@ -1050,12 +1075,12 @@ class McpServer:
                 entries = [e for e in entries if e.kind == "folder"]
             elif kind_filter is not None:
                 entries = [e for e in entries if e.kind != "folder" and e.mediatype == kind_filter]
-            return [t.model_dump(mode="json") for t in entries]
+            return [t.to_public_dict() for t in entries]
         if name == "o2cloud_doctor":
             items = run_doctor(
                 self.profile,
                 svc.config,
-                SecretStore(self.profile),
+                build_secret_store(self.profile, svc.config),
                 online=bool(args.get("online", True)),
                 service=svc,
             )
@@ -1063,7 +1088,9 @@ class McpServer:
 
         # --- write tools --------------------------------------------------
         if name == "o2cloud_index_refresh":
-            return MetadataIndex(self.profile).refresh(svc, str(args.get("remote", "/")))
+            return build_metadata_index(self.profile, svc.config).refresh(
+                svc, str(args.get("remote", "/"))
+            )
         if name == "o2cloud_mkdir":
             remote = str(args["remote"])
             svc.mkdir(remote, parents=bool(args.get("parents", False)))
@@ -1141,7 +1168,7 @@ class McpServer:
                     description=str(args.get("description", "")),
                     is_folder=False,
                 )
-            return link.model_dump(mode="json")
+            return link.to_public_dict()
         if name == "o2cloud_trash_restore":
             item_id = str(args["item_id"])
             svc.trash.restore(item_id)
@@ -1151,6 +1178,8 @@ class McpServer:
         if name == "o2cloud_rm":
             remote = str(args["remote"])
             permanent = bool(args.get("permanent", False))
+            if permanent and args.get("confirm") is not True:
+                raise UsageError("o2cloud_rm with permanent=true requires confirm=true")
             svc.remove(remote, permanent=permanent)
             return {"removed": remote, "permanent": permanent}
         if name == "o2cloud_share_revoke":
@@ -1179,14 +1208,31 @@ class McpServer:
                 if callable(reconf):
                     with contextlib.suppress(OSError, ValueError):
                         reconf(encoding="utf-8", errors="replace")
-        for raw_line in in_stream:
+        while True:
+            raw_line = in_stream.readline(MAX_STDIO_LINE_BYTES + 1)
+            if not raw_line:
+                break
+            if len(raw_line) > MAX_STDIO_LINE_BYTES and not raw_line.endswith("\n"):
+                # Drain the remainder of the oversized line without buffering it.
+                while True:
+                    discard = in_stream.readline(65536)
+                    if not discard or discard.endswith("\n"):
+                        break
+                resp: dict[str, Any] | None = _rpc_error(
+                    None,
+                    -32600,
+                    f"request exceeds maximum line size ({MAX_STDIO_LINE_BYTES} bytes)",
+                )
+                out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                out_stream.flush()
+                continue
             line = raw_line.strip()
             if not line:
                 continue
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError as exc:
-                resp: dict[str, Any] | None = _rpc_error(None, -32700, f"parse error: {exc}")
+                resp = _rpc_error(None, -32700, f"parse error: {exc}")
             else:
                 if not isinstance(msg, dict):
                     resp = _rpc_error(None, -32600, "invalid request: expected JSON object")

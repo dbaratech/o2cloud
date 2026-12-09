@@ -36,10 +36,12 @@ class AuthApi:
         )
 
     def logout(self) -> None:
-        """SAPI exposes no confirmed logout endpoint; clearing local state suffices.
+        """Clear local session only; SAPI exposes no confirmed server-side logout endpoint.
 
-        The stored ``validationKey`` is removed by the service/command layer; this
-        is a no-op server-side (the key simply stops being sent).
+        The stored ``validationKey`` and cookies are removed from the local keyring
+        and session metadata by the command layer, **without** invalidating the
+        servlet ``JSESSIONID`` on O2's server. If you suspect session compromise,
+        sign out in the O2 Cloud web portal and rotate your Mi O2 password.
         """
         return None
 

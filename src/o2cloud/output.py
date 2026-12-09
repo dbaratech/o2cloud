@@ -56,7 +56,9 @@ from .errors import (
     EXIT_USAGE,
     O2CloudError,
     UsageError,
+    _redact_detail,
 )
+from .logging import redact
 
 ItemStatus = Literal["ok", "skipped", "conflict", "failed"]
 
@@ -99,13 +101,14 @@ class BatchItem:
     @classmethod
     def failed(cls, target: str, error: O2CloudError, **detail: Any) -> BatchItem:
         merged = {**error.detail, **detail} if (error.detail or detail) else None
+        redacted_detail = _redact_detail(merged) if merged is not None else None
         return cls(
             target=target,
             status="failed",
-            message=error.message,
+            message=redact(error.message),
             code=error.code,
             exit_code=error.exit_code,
-            detail=merged,
+            detail=redacted_detail,
         )
 
     def item_exit_code(self) -> int:
@@ -117,11 +120,11 @@ class BatchItem:
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"target": self.target, "status": self.status}
         if self.message is not None:
-            payload["message"] = self.message
+            payload["message"] = redact(self.message)
         if self.code is not None:
             payload["code"] = self.code
         if self.detail:
-            payload["detail"] = self.detail
+            payload["detail"] = _redact_detail(self.detail)
         return payload
 
 
@@ -247,7 +250,7 @@ def emit_error(
     if json_mode:
         _write_json(error_envelope(command, error), stream)
     else:
-        stream.write(f"error [{error.code}]: {error.message}\n")
+        stream.write(f"error [{error.code}]: {sanitize_terminal_text(redact(error.message))}\n")
         stream.flush()
     return error.exit_code
 
@@ -266,9 +269,9 @@ def emit_batch(
         _write_json(envelope, stream)
     else:
         for item in items:
-            line = f"{item.status:>8}  {item.target}"
+            line = f"{item.status:>8}  {sanitize_terminal_text(item.target)}"
             if item.message:
-                line += f"  — {item.message}"
+                line += f"  — {sanitize_terminal_text(redact(item.message))}"
             stream.write(line + "\n")
         stream.flush()
     return exit_code
@@ -347,11 +350,27 @@ def format_bytes(num_bytes: int | None) -> str:
     return f"{num_bytes} B"  # pragma: no cover
 
 
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OTHER_RE = re.compile(r"\x1b[@-Z\\-_]")
+_BIDI_AND_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI/OSC escape sequences, C0/C1 control chars, and Unicode BiDi overrides."""
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_OTHER_RE.sub("", cleaned)
+    return _BIDI_AND_CTRL_RE.sub("", cleaned)
+
+
 def _format_table(
     headers: list[str], rows: list[list[str]], *, right_align: frozenset[int] = frozenset()
 ) -> str:
-    widths = [len(h) for h in headers]
-    for row in rows:
+    safe_headers = [sanitize_terminal_text(h) for h in headers]
+    safe_rows = [[sanitize_terminal_text(cell) for cell in row] for row in rows]
+    widths = [len(h) for h in safe_headers]
+    for row in safe_rows:
         for i, cell in enumerate(row):
             widths[i] = max(widths[i], len(cell))
 
@@ -362,8 +381,8 @@ def _format_table(
         ]
         return "  ".join(parts).rstrip()
 
-    lines = [_fmt(headers), _fmt(["-" * w for w in widths])]
-    lines.extend(_fmt(r) for r in rows)
+    lines = [_fmt(safe_headers), _fmt(["-" * w for w in widths])]
+    lines.extend(_fmt(r) for r in safe_rows)
     return "\n".join(lines)
 
 
@@ -395,7 +414,7 @@ def _human_quota(data: dict[str, Any]) -> str:
 
 
 def _human_du(data: dict[str, Any]) -> str:
-    path = data.get("path", "/")
+    path = sanitize_terminal_text(str(data.get("path", "/")))
     total = format_bytes(data.get("total_bytes"))
     files = data.get("files", 0)
     folders = data.get("folders", 0)
@@ -458,20 +477,20 @@ def _human_sync(data: dict[str, Any]) -> str:
 
 
 def _human_stat(data: dict[str, Any]) -> str:
-    kind = str(data.get("mediatype") or "file")
+    kind = sanitize_terminal_text(str(data.get("mediatype") or "file"))
     lines = [
-        f"Name:   {data.get('name') or data.get('id') or '-'}",
-        f"ID:     {data.get('id') or '-'}",
+        f"Name:   {sanitize_terminal_text(str(data.get('name') or data.get('id') or '-'))}",
+        f"ID:     {sanitize_terminal_text(str(data.get('id') or '-'))}",
         f"Type:   {kind}",
     ]
     if kind != "folder":
         lines.append(f"Size:   {format_bytes(data.get('size'))}")
     if data.get("etag"):
-        lines.append(f"ETag:   {data['etag']}")
+        lines.append(f"ETag:   {sanitize_terminal_text(str(data['etag']))}")
     if data.get("folder_id"):
-        lines.append(f"Parent: {data['folder_id']}")
+        lines.append(f"Parent: {sanitize_terminal_text(str(data['folder_id']))}")
     if data.get("date") is not None:
-        lines.append(f"Date:   {data['date']}")
+        lines.append(f"Date:   {sanitize_terminal_text(str(data['date']))}")
     return "\n".join(lines)
 
 
@@ -482,7 +501,7 @@ def _human_whoami(data: dict[str, Any]) -> str:
         ("Email", data.get("email")),
         ("MSISDN", data.get("msisdn")),
     ]
-    lines = [f"{label}: {val}" for label, val in fields if val]
+    lines = [f"{label}: {sanitize_terminal_text(str(val))}" for label, val in fields if val]
     return "\n".join(lines) if lines else json.dumps(data, ensure_ascii=False, indent=2)
 
 
@@ -494,7 +513,10 @@ def _human_account(data: dict[str, Any]) -> str:
     plans = data.get("plans")
     if isinstance(plans, list) and plans:
         plan_strs = [
-            f"{p.get('name') or 'plan'} ({p.get('quota')})" for p in plans if isinstance(p, dict)
+            f"{sanitize_terminal_text(str(p.get('name') or 'plan'))} "
+            f"({sanitize_terminal_text(str(p.get('quota')))})"
+            for p in plans
+            if isinstance(p, dict)
         ]
         if plan_strs:
             lines.append("Plans: " + ", ".join(plan_strs))
@@ -519,9 +541,11 @@ def _human_share(data: Any) -> str:
     if isinstance(data, dict):
         url = data.get("url")
         sid = data.get("id")
-        kind = data.get("kind", "media")
+        kind = sanitize_terminal_text(str(data.get("kind", "media")))
         if sid or url:
-            return f"shared ({kind}) id={sid or '-'}  url={url or '-'}"
+            safe_sid = sanitize_terminal_text(str(sid or "-"))
+            safe_url = sanitize_terminal_text(str(url or "-"))
+            return f"shared ({kind}) id={safe_sid}  url={safe_url}"
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
@@ -540,7 +564,7 @@ def _human_trash(items: list[dict[str, Any]]) -> str:
 
 
 def _human_dedupe(data: dict[str, Any]) -> str:
-    path = data.get("path", "/")
+    path = sanitize_terminal_text(str(data.get("path", "/")))
     by = data.get("by", "etag")
     groups = data.get("groups", [])
     dup_count = data.get("duplicate_files", 0)
@@ -607,6 +631,7 @@ __all__ = [
     "format_bytes",
     "parse_size",
     "matches_size",
+    "sanitize_terminal_text",
     "success_envelope",
     "error_envelope",
     "batch_envelope",

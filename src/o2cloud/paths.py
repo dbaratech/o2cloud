@@ -32,6 +32,8 @@ def normalize_remote(path: str) -> str:
     if not text.startswith("/"):
         text = "/" + text
     collapsed = posixpath.normpath(text)
+    if collapsed.startswith("//"):
+        collapsed = "/" + collapsed.lstrip("/")
     return collapsed if collapsed != "." else "/"
 
 

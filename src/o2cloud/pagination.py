@@ -15,6 +15,7 @@ T = TypeVar("T")
 
 DEFAULT_PAGE_LIMIT = 100
 MAX_PAGE_LIMIT = 1000
+MAX_CURSOR_OFFSET = 10_000_000
 
 
 def validate_limit(limit: int | None, *, default: int = DEFAULT_PAGE_LIMIT) -> int:
@@ -92,7 +93,12 @@ def decode_cursor(
     scope = data.get("s")
     fhash = data.get("f")
     gen = data.get("g")
-    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+    if (
+        isinstance(offset, bool)
+        or not isinstance(offset, int)
+        or offset < 0
+        or offset > MAX_CURSOR_OFFSET
+    ):
         raise UsageError("invalid pagination cursor offset")
     if scope != expected_scope:
         raise UsageError(

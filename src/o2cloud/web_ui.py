@@ -10,6 +10,19 @@ from __future__ import annotations
 
 import html
 import json
+import secrets
+
+
+def _safe_json_for_html(data: dict[str, object]) -> str:
+    """Serialize JSON safely for embedding inside an HTML ``<script>`` element."""
+    raw = json.dumps(data, ensure_ascii=False)
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def render_web_console_html(
@@ -19,21 +32,22 @@ def render_web_console_html(
     version: str,
     lang: str = "es",
     read_only: bool = False,
+    csp_nonce: str | None = None,
 ) -> str:
     """Render the complete single-page local web console HTML document."""
     safe_lang = "es" if lang.lower().startswith("es") else "en"
-    boot = json.dumps(
+    boot = _safe_json_for_html(
         {
             "token": session_token,
             "profile": profile,
             "version": version,
             "lang": safe_lang,
             "readOnly": read_only,
-        },
-        ensure_ascii=False,
+        }
     )
-    esc_profile = html.escape(profile)
-    esc_version = html.escape(version)
+    esc_profile = html.escape(profile, quote=True)
+    esc_version = html.escape(version, quote=True)
+    esc_nonce = html.escape(csp_nonce or secrets.token_urlsafe(16), quote=True)
     mode_badge = "Solo lectura" if read_only else "Lectura y escritura"
 
     return f"""<!DOCTYPE html>
@@ -42,7 +56,7 @@ def render_web_console_html(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>o2cloud — Consola local ({esc_profile})</title>
-  <style>
+  <style nonce="{esc_nonce}">
     :root {{
       --bg: #ffffff;
       --surface: #f4f6f9;
@@ -182,6 +196,7 @@ def render_web_console_html(
       align-items: center;
       margin-bottom: 0.75rem;
     }}
+    .toolbar-top-space {{ margin-top: 0.75rem; }}
     .breadcrumbs ol {{
       list-style: none;
       margin: 0 0 0.75rem 0;
@@ -385,7 +400,7 @@ def render_web_console_html(
             </tbody>
           </table>
         </div>
-        <div class="toolbar" style="margin-top: 0.75rem;">
+        <div class="toolbar toolbar-top-space">
           <button type="button" class="btn-secondary" id="btn-files-next" disabled>Siguiente página</button>
         </div>
       </div>
@@ -451,11 +466,30 @@ def render_web_console_html(
     o2cloud {esc_version} · API de producto v1 (<a href="/api/v1/openapi.json">OpenAPI JSON</a>) · Loopback local
   </footer>
 
-  <script>
-    const BOOT = {boot};
+  <script id="o2cloud-boot" type="application/json">{boot}</script>
+  <script nonce="{esc_nonce}">
+    (() => {{
+    const BOOT = JSON.parse(document.getElementById("o2cloud-boot").textContent || "{{}}");
     let currentPath = "/";
     let nextCursor = null;
     let selectedItems = new Set();
+
+    function el(tag, props = null, children = []) {{
+      const node = document.createElement(tag);
+      if (props) {{
+        for (const [k, v] of Object.entries(props)) {{
+          if (k === "textContent") node.textContent = v;
+          else if (k === "className") node.className = v;
+          else if (k === "colSpan") node.colSpan = v;
+          else node.setAttribute(k, String(v));
+        }}
+      }}
+      for (const child of children) {{
+        if (child == null) continue;
+        node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+      }}
+      return node;
+    }}
 
     async function apiFetch(path, opts = {{}}) {{
       const headers = Object.assign(
@@ -477,14 +511,14 @@ def render_web_console_html(
       document.getElementById("live-status").textContent = msg;
     }}
     function showAlert(msg) {{
-      const el = document.getElementById("alert-box");
-      el.textContent = "Error: " + msg;
-      el.classList.add("visible");
+      const box = document.getElementById("alert-box");
+      box.textContent = "Error: " + msg;
+      box.classList.add("visible");
     }}
     function clearAlert() {{
-      const el = document.getElementById("alert-box");
-      el.textContent = "";
-      el.classList.remove("visible");
+      const box = document.getElementById("alert-box");
+      box.textContent = "";
+      box.classList.remove("visible");
     }}
 
     function switchView(name) {{
@@ -512,14 +546,27 @@ def render_web_console_html(
         const res = await apiFetch("/api/v1/session");
         const s = res.data;
         const badge = document.getElementById("hdr-session");
-        badge.textContent = "Sesión: " + s.state;
+        badge.textContent = "Sesión: " + String(s.state ?? "");
         badge.className = "badge " + (s.state === "authenticated" ? "badge-ok" : "badge-err");
-        document.getElementById("session-summary").innerHTML =
-          `<p><strong>Estado:</strong> ${{s.state}}</p>` +
-          `<p><strong>Perfil:</strong> ${{s.profile}} · <strong>Origen:</strong> ${{s.base_url}}</p>` +
-          (s.account ? `<p><strong>Cuenta:</strong> ${{s.account.username || s.account.email || "-"}}</p>` : "") +
-          (s.next_action ? `<p><strong>Siguiente acción:</strong> ${{s.next_action}}</p>` : "");
-        setStatus("Sesión comprobada: " + s.state);
+        const summary = document.getElementById("session-summary");
+        const rows = [
+          el("p", null, [el("strong", {{ textContent: "Estado:" }}), " " + String(s.state ?? "")]),
+          el("p", null, [
+            el("strong", {{ textContent: "Perfil:" }}),
+            " " + String(s.profile ?? "") + " · ",
+            el("strong", {{ textContent: "Origen:" }}),
+            " " + String(s.base_url ?? ""),
+          ]),
+        ];
+        if (s.account) {{
+          const acctLabel = s.account.username || s.account.email || "-";
+          rows.push(el("p", null, [el("strong", {{ textContent: "Cuenta:" }}), " " + String(acctLabel)]));
+        }}
+        if (s.next_action) {{
+          rows.push(el("p", null, [el("strong", {{ textContent: "Siguiente acción:" }}), " " + String(s.next_action)]));
+        }}
+        summary.replaceChildren(...rows);
+        setStatus("Sesión comprobada: " + String(s.state ?? ""));
       }} catch (_e) {{}}
     }}
 
@@ -555,30 +602,45 @@ def render_web_console_html(
         document.getElementById("btn-files-next").disabled = !nextCursor;
         document.getElementById("cache-badge").textContent = "Estado: " + (page.coverage_state || "live");
         const tbody = document.getElementById("files-tbody");
-        tbody.innerHTML = "";
+        tbody.replaceChildren();
         if (!page.items.length) {{
           const msg = q ? "Sin coincidencias para el filtro. Usa «Limpiar filtros»." : "Carpeta vacía. Sube tu primer archivo arriba.";
-          tbody.innerHTML = `<tr><td colspan="5">${{msg}}</td></tr>`;
+          tbody.appendChild(el("tr", null, [el("td", {{ colSpan: 5, textContent: msg }})]));
           return;
         }}
         page.items.forEach(item => {{
-          const tr = document.createElement("tr");
-          const itemPath = item.path || (currentPath.replace(/\\/$/, "") + "/" + (item.name || item.id));
-          tr.innerHTML =
-            `<td><input type="checkbox" aria-label="Seleccionar ${{item.name || item.id}}"></td>` +
-            `<td><button type="button" class="btn-secondary">${{item.name || item.id}}${{item.mediatype === "folder" ? "/" : ""}}</button></td>` +
-            `<td>${{item.mediatype}}</td>` +
-            `<td>${{item.size ?? "-"}}</td>` +
-            `<td class="col-hide-sm">${{item.id}}</td>`;
-          tr.querySelector("input").addEventListener("change", (e) => {{
+          const displayName = String(item.name || item.id || "");
+          const itemPath = item.path || (currentPath.replace(/\\/$/, "") + "/" + displayName);
+          const checkbox = el("input", {{
+            type: "checkbox",
+            "aria-label": "Seleccionar " + displayName,
+          }});
+          checkbox.addEventListener("change", (e) => {{
             if (e.target.checked) selectedItems.add(itemPath);
             else selectedItems.delete(itemPath);
           }});
-          tr.querySelector("button").addEventListener("click", () => {{
-            if (item.mediatype === "folder") loadFiles(itemPath, null);
-            else document.getElementById("file-inspector").innerHTML =
-              `<h2>Detalle por ID</h2><pre>${{JSON.stringify(item, null, 2)}}</pre>`;
+          const openBtn = el("button", {{
+            type: "button",
+            className: "btn-secondary",
+            textContent: displayName + (item.mediatype === "folder" ? "/" : ""),
           }});
+          openBtn.addEventListener("click", () => {{
+            if (item.mediatype === "folder") loadFiles(itemPath, null);
+            else {{
+              const inspector = document.getElementById("file-inspector");
+              inspector.replaceChildren(
+                el("h2", {{ textContent: "Detalle por ID" }}),
+                el("pre", {{ textContent: JSON.stringify(item, null, 2) }})
+              );
+            }}
+          }});
+          const tr = el("tr", null, [
+            el("td", null, [checkbox]),
+            el("td", null, [openBtn]),
+            el("td", {{ textContent: String(item.mediatype ?? "") }}),
+            el("td", {{ textContent: item.size == null ? "-" : String(item.size) }}),
+            el("td", {{ className: "col-hide-sm", textContent: String(item.id ?? "") }}),
+          ]);
           tbody.appendChild(tr);
         }});
         setStatus(`Mostrando ${{page.items.length}} elemento(s) en ${{currentPath}}`);
@@ -618,10 +680,20 @@ def render_web_console_html(
       try {{
         const res = await apiFetch("/api/v1/storage");
         const d = res.data;
-        document.getElementById("storage-quota").innerHTML =
-          `<p>Usado: <strong>${{d.quota.used}}</strong> / Total: <strong>${{d.quota.total}}</strong> · Libre: <strong>${{d.quota.free}}</strong></p>`;
-        document.getElementById("storage-dedupe").innerHTML =
-          `<p>Grupos candidatos: ${{d.dedupe ? d.dedupe.groups_count : 0}} (base: candidate_heuristic)</p>`;
+        document.getElementById("storage-quota").replaceChildren(
+          el("p", null, [
+            "Usado: ",
+            el("strong", {{ textContent: String(d.quota.used) }}),
+            " / Total: ",
+            el("strong", {{ textContent: String(d.quota.total) }}),
+            " · Libre: ",
+            el("strong", {{ textContent: String(d.quota.free) }}),
+          ])
+        );
+        const groupsCount = d.dedupe ? d.dedupe.groups_count : 0;
+        document.getElementById("storage-dedupe").replaceChildren(
+          el("p", {{ textContent: "Grupos candidatos: " + String(groupsCount) + " (base: candidate_heuristic)" }})
+        );
       }} catch (_e) {{}}
     }}
 
@@ -630,20 +702,41 @@ def render_web_console_html(
         const res = await apiFetch("/api/v1/jobs");
         const items = res.data.items || [];
         const box = document.getElementById("jobs-list");
-        if (!items.length) {{ box.innerHTML = "<p>No hay trabajos registrados.</p>"; return; }}
-        box.innerHTML = items.map(j =>
-          `<div class="panel"><strong>${{j.job_id}}</strong> [${{j.state}}] (${{j.kind}}) ` +
-          `${{j.progress.done}}/${{j.progress.total}} ok ` +
-          `<button type="button" class="btn-secondary" onclick="showJob('${{j.job_id}}')">Inspeccionar</button> ` +
-          `<button type="button" class="btn" onclick="retryJob('${{j.job_id}}')">Reintentar pendientes</button></div>`
-        ).join("");
+        if (!items.length) {{
+          box.replaceChildren(el("p", {{ textContent: "No hay trabajos registrados." }}));
+          return;
+        }}
+        const panels = items.map(j => {{
+          const btnInspect = el("button", {{
+            type: "button",
+            className: "btn-secondary",
+            textContent: "Inspeccionar",
+          }});
+          btnInspect.addEventListener("click", () => showJob(j.job_id));
+          const btnRetry = el("button", {{
+            type: "button",
+            className: "btn",
+            textContent: "Reintentar pendientes",
+          }});
+          btnRetry.addEventListener("click", () => retryJob(j.job_id));
+          return el("div", {{ className: "panel" }}, [
+            el("strong", {{ textContent: String(j.job_id ?? "") }}),
+            ` [${{String(j.state ?? "")}}] (${{String(j.kind ?? "")}}) ${{String(j.progress.done)}}/${{String(j.progress.total)}} ok `,
+            btnInspect,
+            " ",
+            btnRetry,
+          ]);
+        }});
+        box.replaceChildren(...panels);
       }} catch (_e) {{}}
     }}
 
     async function showJob(id) {{
       const res = await apiFetch("/api/v1/jobs/" + encodeURIComponent(id));
-      document.getElementById("job-detail").innerHTML =
-        `<h2>Trabajo ${{id}}</h2><pre>${{JSON.stringify(res.data, null, 2)}}</pre>`;
+      document.getElementById("job-detail").replaceChildren(
+        el("h2", {{ textContent: "Trabajo " + String(id) }}),
+        el("pre", {{ textContent: JSON.stringify(res.data, null, 2) }})
+      );
     }}
     async function retryJob(id) {{
       await apiFetch("/api/v1/jobs/" + encodeURIComponent(id) + "/retry", {{ method: "POST" }});
@@ -655,15 +748,17 @@ def render_web_console_html(
     async function loadShares() {{
       try {{
         const res = await apiFetch("/api/v1/shares");
-        document.getElementById("shares-list").innerHTML =
-          `<pre>${{JSON.stringify(res.data, null, 2)}}</pre>`;
+        document.getElementById("shares-list").replaceChildren(
+          el("pre", {{ textContent: JSON.stringify(res.data, null, 2) }})
+        );
       }} catch (_e) {{}}
     }}
     async function loadTrash() {{
       try {{
         const res = await apiFetch("/api/v1/trash");
-        document.getElementById("trash-list").innerHTML =
-          `<pre>${{JSON.stringify(res.data, null, 2)}}</pre>`;
+        document.getElementById("trash-list").replaceChildren(
+          el("pre", {{ textContent: JSON.stringify(res.data, null, 2) }})
+        );
       }} catch (_e) {{}}
     }}
     document.getElementById("btn-trash-refresh").addEventListener("click", loadTrash);
@@ -694,6 +789,7 @@ def render_web_console_html(
     }});
 
     loadSession();
+    }})();
   </script>
 </body>
 </html>

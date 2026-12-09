@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 from o2cloud.cli import app
 from o2cloud.config import AppConfig
 from o2cloud.errors import UsageError
-from o2cloud.secrets import SecretStore
+from o2cloud.secrets import SecretStore, build_secret_store
 from o2cloud.service import ConflictPolicy, O2CloudService
 
 TOKEN = "0123456789abcdef0123456789abcdef"
@@ -128,7 +128,7 @@ def test_login_import_cookie_from_stdin_and_verify() -> None:
     assert data["mode"] == "import-cookie"
     assert data["verified"] is True
     assert data["account_id"] == "u42"
-    assert SecretStore("default").token == TOKEN
+    assert build_secret_store("default", AppConfig()).token == TOKEN
 
     # Empty stdin -> UsageError (exit 1).
     res_empty = runner.invoke(app, ["login", "--import-cookie", "-", "--json"], input="   \n")

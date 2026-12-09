@@ -16,15 +16,20 @@ from keyring.errors import KeyringError
 
 from ..errors import O2CloudError, UsageError
 from ..output import BatchItem
-from ..secrets import SecretStore
+from ..secrets import build_secret_store
 from ..service import O2CloudService
+from ..session import load_session, verify_session_scope
 from ..state import AppState, emit_fail, emit_items, emit_ok
 
 
 def build_service(state: AppState) -> O2CloudService:
     """Construct a service for the active profile (no network at construction)."""
     try:
-        return O2CloudService(state.config, SecretStore(state.profile))
+        cfg = state.config
+        store = build_secret_store(state.profile, cfg)
+        if not store.is_env_injected:
+            verify_session_scope(load_session(state.profile), expected_base_url=cfg.base_url)
+        return O2CloudService(cfg, store)
     except O2CloudError:
         raise
     except (KeyringError, sqlite3.Error, ValueError, OSError) as exc:

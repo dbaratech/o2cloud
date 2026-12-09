@@ -14,19 +14,46 @@ to ``platformdirs`` locations.
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from pathlib import Path
 from typing import Any
 
 from platformdirs import user_config_dir, user_state_dir
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from . import __version__
+from ._fs_private import atomic_write_private_text
+from .secrets import normalize_profile
 
 APP_NAME = "o2cloud"
 DEFAULT_PROFILE = "default"
+
+
+def validate_https_url(url: str, *, field_name: str = "url") -> str:
+    """Validate that *url* uses ``https://`` with a valid host and no control chars."""
+    from urllib.parse import urlsplit
+
+    from .errors import UsageError
+
+    cleaned = url.strip()
+    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise UsageError(f"invalid {field_name}: must be a clean https:// URL")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise UsageError(
+            f"{field_name} must use https:// scheme (got {url!r})",
+            detail={"field": field_name},
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise UsageError(
+            f"{field_name} must not contain embedded credentials",
+            detail={"field": field_name},
+        )
+    return cleaned
+
 
 # Observed OIDC parameters (docs/api-reference.md). Non-secret; safe defaults.
 DEFAULT_OIDC_AUTHORIZE_BASE = "https://t3.o2online.es/acceso/"
@@ -52,7 +79,7 @@ def state_root() -> Path:
 
 def state_dir(profile: str = DEFAULT_PROFILE) -> Path:
     """Per-profile state directory (non-secret metadata, caches, sync manifests)."""
-    return state_root() / profile
+    return state_root() / normalize_profile(profile)
 
 
 def config_file() -> Path:
@@ -97,6 +124,11 @@ class AppConfig(BaseSettings):
     oidc_acr_values: str = DEFAULT_OIDC_ACR_VALUES
     oidc_redirect_uri: str = DEFAULT_OIDC_REDIRECT_URI
 
+    @field_validator("base_url", "upload_base_url", "oidc_authorize_base", "oidc_redirect_uri")
+    @classmethod
+    def _validate_urls(cls, value: str, info: Any) -> str:
+        return validate_https_url(value, field_name=str(getattr(info, "field_name", "url")))
+
 
 # Keys a user may read/write via `o2cloud config get/set` (module constant, not a
 # pydantic field, so it never leaks into AppConfig.model_fields).
@@ -136,7 +168,8 @@ def _read_profile_values(profile: str) -> dict[str, Any]:
 
 def load_config(profile: str = DEFAULT_PROFILE) -> AppConfig:
     """Resolve effective config for *profile* (env > TOML > defaults)."""
-    toml_values = _read_profile_values(profile)
+    norm_profile = normalize_profile(profile)
+    toml_values = _read_profile_values(norm_profile)
     # Env-aware base (defaults + O2CLOUD_* env applied by pydantic-settings).
     env_config = AppConfig()
 
@@ -153,17 +186,37 @@ def load_config(profile: str = DEFAULT_PROFILE) -> AppConfig:
 
     if not overrides:
         return env_config
-    return env_config.model_copy(update=overrides)
+    merged = {**env_config.model_dump(), **overrides}
+    return AppConfig.model_validate(merged)
 
 
 def _toml_scalar(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            from .errors import UsageError
+
+            raise UsageError(f"non-finite float cannot be persisted to TOML: {value!r}")
         return repr(value)
-    # string — escape backslashes and quotes for a basic TOML basic-string.
-    text = str(value).replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{text}"'
+    # TOML basic string: escape backslash, double quote, and all control chars (< 0x20, 0x7F).
+    out: list[str] = ['"']
+    ctrl_map = {"\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+    for ch in str(value):
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch in ctrl_map:
+            out.append(ctrl_map[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
 
 
 def _dump_toml(data: dict[str, dict[str, Any]]) -> str:
@@ -175,7 +228,8 @@ def _dump_toml(data: dict[str, dict[str, Any]]) -> str:
         "",
     ]
     for profile, values in data.items():
-        lines.append(f"[profiles.{profile}]")
+        norm_profile = normalize_profile(profile)
+        lines.append(f"[profiles.{norm_profile}]")
         for key in sorted(values):
             lines.append(f"{key} = {_toml_scalar(values[key])}")
         lines.append("")
@@ -184,16 +238,17 @@ def _dump_toml(data: dict[str, dict[str, Any]]) -> str:
 
 def get_value(profile: str, key: str) -> Any:
     """Return the effective value of *key* for *profile*."""
+    norm_profile = normalize_profile(profile)
     if key not in AppConfig.model_fields:
         from .errors import UsageError
 
         raise UsageError(f"unknown config key: {key!r}")
-    return getattr(load_config(profile), key)
+    return getattr(load_config(norm_profile), key)
 
 
 def get_all(profile: str) -> dict[str, Any]:
     """Return every effective config field for *profile* as a plain dict."""
-    cfg = load_config(profile)
+    cfg = load_config(normalize_profile(profile))
     return {name: getattr(cfg, name) for name in AppConfig.model_fields}
 
 
@@ -205,6 +260,7 @@ def set_value(profile: str, key: str, raw_value: str) -> Any:
     """
     from .errors import UsageError
 
+    norm_profile = normalize_profile(profile)
     if key not in SETTABLE_KEYS:
         raise UsageError(
             f"unknown or read-only config key: {key!r} (settable: {', '.join(SETTABLE_KEYS)})"
@@ -220,15 +276,14 @@ def set_value(profile: str, key: str, raw_value: str) -> Any:
     profiles = data.get("profiles")
     if not isinstance(profiles, dict):
         profiles = {}
-    section = profiles.get(profile)
+    section = profiles.get(norm_profile)
     if not isinstance(section, dict):
         section = {}
     section[key] = coerced
-    profiles[profile] = section
+    profiles[norm_profile] = section
 
     path = config_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_dump_toml(profiles), encoding="utf-8")
+    atomic_write_private_text(path, _dump_toml(profiles))
     return coerced
 
 
@@ -236,6 +291,7 @@ def unset_value(profile: str, key: str) -> bool:
     """Remove *key* from *profile*'s persisted TOML overrides. Returns True if removed."""
     from .errors import UsageError
 
+    norm_profile = normalize_profile(profile)
     if key not in SETTABLE_KEYS:
         raise UsageError(
             f"unknown or read-only config key: {key!r} (settable: {', '.join(SETTABLE_KEYS)})"
@@ -245,19 +301,18 @@ def unset_value(profile: str, key: str) -> bool:
     profiles = data.get("profiles")
     if not isinstance(profiles, dict):
         return False
-    section = profiles.get(profile)
+    section = profiles.get(norm_profile)
     if not isinstance(section, dict) or key not in section:
         return False
 
     del section[key]
     if not section:
-        del profiles[profile]
+        del profiles[norm_profile]
     else:
-        profiles[profile] = section
+        profiles[norm_profile] = section
 
     path = config_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_dump_toml(profiles), encoding="utf-8")
+    atomic_write_private_text(path, _dump_toml(profiles))
     return True
 
 
@@ -283,6 +338,7 @@ __all__ = [
     "DEFAULT_PROFILE",
     "SETTABLE_KEYS",
     "AppConfig",
+    "validate_https_url",
     "config_dir",
     "state_root",
     "state_dir",

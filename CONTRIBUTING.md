@@ -10,8 +10,7 @@ The project targets **Python 3.11+** and is developed with [`uv`](https://docs.a
 ```bash
 git clone https://github.com/dbaratech/o2cloud
 cd o2cloud
-uv venv --python 3.11
-uv pip install -e ".[dev]"     # editable install with dev tooling
+uv sync --frozen --extra dev   # reproducible editable install from uv.lock
 uv run o2cloud --help
 ```
 
@@ -20,7 +19,7 @@ uv run o2cloud --help
 Browser-assisted login uses Playwright, which is an optional extra:
 
 ```bash
-uv pip install -e ".[dev,browser]"
+uv sync --frozen --extra dev --extra browser
 uv run playwright install chromium     # one-time Chromium download
 ```
 
@@ -29,11 +28,17 @@ uv run playwright install chromium     # one-time Chromium download
 Every change must keep the following gate green. Run it locally before opening a pull request:
 
 ```bash
-uv run ruff check .            # lint
+uv lock --check                # lockfile consistency
+uv run ruff check .            # lint + Bandit ("S") security rules
 uv run ruff format --check .   # formatting
 uv run mypy src                # static typing (strict)
-uv run pytest -q               # tests
+uv run pytest -q               # tests (including tests/test_security_audit.py)
 ```
+
+In addition, CI (`.github/workflows/ci.yml`) runs a dedicated `security-audit` job (`pip-audit` over
+`uv export --frozen`), a 3-OS test matrix (`ubuntu-24.04`, `macos-14`, `windows-2022`), and an
+isolated wheel/sdist `package-smoke` job. All workflow actions are pinned to 40-character commit
+SHAs.
 
 `uv run ruff format .` applies formatting fixes in place. See [`docs/testing.md`](docs/testing.md) for
 the full testing guide, including running individual tests and the opt-in live smoke test.
@@ -66,8 +71,10 @@ you add or correct an endpoint, update that reference in the same change.
 ## Releasing
 
 Releases are published to PyPI automatically by the `Publish to PyPI` workflow
-(`.github/workflows/publish.yml`) whenever a GitHub Release is published. It uses PyPI
-**Trusted Publishing** (OpenID Connect), so no PyPI API tokens are stored in the repository.
+(`.github/workflows/publish.yml`) whenever a GitHub Release is published. It runs on pinned
+`ubuntu-24.04` runners with SHA-40 pinned Actions and `uv sync --frozen`, generates **SLSA build
+provenance attestations** (`actions/attest-build-provenance`) for `dist/*`, and publishes via PyPI
+**Trusted Publishing** (OpenID Connect) — no PyPI API tokens are stored in the repository.
 
 ### One-time setup (PyPI side)
 
@@ -93,7 +100,8 @@ After the first successful publish, the pending publisher becomes a regular trus
 2. Move entries from `## [Unreleased]` in `CHANGELOG.md` under the new version heading, commit, and
    open a PR / merge to `main`.
 3. Create a GitHub Release with a tag `vX.Y.Z` (matching `__version__`).
-4. The workflow runs the gate, builds the sdist + wheel, and publishes to PyPI.
+4. The workflow runs the frozen gate, builds the sdist + wheel, generates SLSA build provenance
+   attestations, and publishes to PyPI.
 
 ## Reporting bugs and requesting features
 

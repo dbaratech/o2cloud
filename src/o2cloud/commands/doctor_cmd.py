@@ -133,7 +133,7 @@ def run_doctor(
     # 2. Credentials check (presence + required cookie keys; never reveals values).
     token: str | None = None
     cookie: str | None = None
-    token_src = "missing"
+    token_src = "missing"  # noqa: S105 - status label, not a secret
     cookie_src = "missing"
     cred_error: AuthError | None = None
     try:
@@ -342,7 +342,9 @@ def doctor(
         cfg = state.config
     except (O2CloudError, tomllib.TOMLDecodeError, OSError):
         cfg = AppConfig()
-    items = run_doctor(state.profile, cfg, SecretStore(state.profile), online=online)
+    from ..secrets import build_secret_store
+
+    items = run_doctor(state.profile, cfg, build_secret_store(state.profile, cfg), online=online)
     emit_items(state, "doctor", items)
 
 

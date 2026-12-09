@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, Protocol, cast
 from urllib.parse import urlparse
 
-from ..config import AppConfig
+from ..config import AppConfig, validate_https_url
 from ..errors import AuthError
 
 INSTALL_HINT = (
@@ -29,7 +29,8 @@ INSTALL_HINT = (
     "  • uv tool install --with playwright --with-executables-from playwright . "
     "&& playwright install chromium\n"
     "  • (dev checkout) uv sync --extra browser && uv run playwright install chromium\n"
-    "Or use the manual path: o2cloud login --import-cookie '<full Cookie header>'"
+    "Or use the manual path via stdin (avoids argv/history leaks): "
+    "pbpaste | o2cloud login --import-cookie - --verify"
 )
 
 
@@ -43,9 +44,10 @@ def is_available() -> bool:
 
 
 def _domain_matches(cookie: dict[str, Any], host: str) -> bool:
-    """Standard cookie domain-match: does *cookie*'s domain apply to *host*?"""
-    dom = str(cookie.get("domain", "")).lstrip(".")
-    return bool(dom) and (host == dom or host.endswith("." + dom))
+    """Standard case-insensitive cookie domain-match: does *cookie*'s domain apply to *host*?"""
+    dom = str(cookie.get("domain", "")).lstrip(".").lower()
+    norm_host = host.strip().lower()
+    return bool(dom) and (norm_host == dom or norm_host.endswith("." + dom))
 
 
 def _cookies_to_header(cookies: Sequence[dict[str, Any]], *, host: str | None = None) -> str | None:
@@ -118,10 +120,12 @@ def browser_login(
     (missing Chromium, launch error, user-closed window, timeout) becomes an :class:`AuthError`, and
     the browser is **always** closed. ``_open_session``/``_sleep``/``_clock`` are test seams.
     """
+    base_url = validate_https_url(config.base_url, field_name="base_url")
     open_session = _open_session or _open_real_session
-    host = urlparse(config.base_url).hostname  # harvest only cookies for the SAPI host (M1)
+    # Harvest only cookies for the SAPI host (M1).
+    host = (urlparse(base_url).hostname or "").lower()
     try:
-        session = open_session(headless=headless, base_url=config.base_url)
+        session = open_session(headless=headless, base_url=base_url)
     except _MissingChromium as exc:
         raise AuthError(
             f"Chromium is not installed. {INSTALL_HINT}", detail={"reason": str(exc)}
@@ -132,7 +136,7 @@ def browser_login(
         ) from exc
 
     try:
-        session.goto(config.base_url.rstrip("/") + "/login")
+        session.goto(base_url.rstrip("/") + "/login")
         header = _poll_for_session(
             session.cookies, timeout_s=timeout_s, host=host, sleep=_sleep, clock=_clock
         )

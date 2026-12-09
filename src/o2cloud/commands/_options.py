@@ -12,8 +12,10 @@ from __future__ import annotations
 import typer
 
 from ..config import DEFAULT_PROFILE
+from ..errors import O2CloudError
 from ..logging import setup_logging
-from ..state import AppState
+from ..secrets import normalize_profile
+from ..state import AppState, emit_fail
 
 # Shared OptionInfo defaults — safe to reuse across command signatures.
 JSON_OPT = typer.Option(
@@ -36,13 +38,19 @@ def resolve_state(
 ) -> AppState:
     """Merge root-callback state with command-level flags and configure logging."""
     root = ctx.obj if isinstance(ctx.obj, AppState) else AppState()
+    raw_profile = profile if profile != DEFAULT_PROFILE else root.profile
     merged = AppState(
         json=root.json or json,
         verbose=root.verbose or verbose,
         quiet=root.quiet or quiet,
-        profile=profile if profile != DEFAULT_PROFILE else root.profile,
+        profile=DEFAULT_PROFILE,
     )
     setup_logging(verbose=merged.verbose, quiet=merged.quiet)
+    try:
+        merged.profile = normalize_profile(raw_profile)
+    except O2CloudError as exc:
+        cmd_name = (ctx.command_path or "o2cloud").removeprefix("o2cloud").strip() or "o2cloud"
+        emit_fail(merged, cmd_name, exc)
     ctx.obj = merged
     return merged
 

@@ -94,11 +94,14 @@ password; the SMS one-time code is mandatory.
   does not work.
 - Client state is cached in `localStorage['omhls']` (plus `omhls.fingerprintKey`) — "OMH" =
   OneMediaHub.
-- **CLI auth:** `o2cloud login --import-cookie '<full Cookie header>'` captured from a logged-in
-  `/sapi/*` request in DevTools (the `-b '…'` of "Copy as cURL") must contain `JSESSIONID` +
-  `validationKey`. The full cookie header is stored in the keyring and replayed on every request;
-  `validationkey` is also sent as the query parameter. Re-run `login` when a request returns 401
-  (session expiry). The browser-assisted `o2cloud login` automates this capture.
+- **CLI auth:** `o2cloud login --import-cookie - --verify` (piped via `stdin`; passing a literal
+  cookie via `argv` emits a `stderr` warning) accepts a SAPI session captured from a logged-in
+  `/sapi/*` request in DevTools (the `-b '…'` of "Copy as cURL"), which must contain `JSESSIONID` +
+  `validationKey`. The full cookie header is stored in the OS keyring (scoped by profile, origin,
+  and account) and replayed over HTTPS with `secure=True` cookies; `validationkey` is also sent as
+  the query parameter. Re-run `login` when a request returns 401 (session expiry). The
+  browser-assisted `o2cloud login` automates this capture. `o2cloud logout` clears local credentials
+  only (SAPI does not expose a confirmed server-side revocation endpoint).
 
 ## Envelopes (confirmed)
 
@@ -139,10 +142,12 @@ password; the SMS one-time code is mandatory.
 - **Download (confirmed live)** — the detail **`url`** is a **host-relative signed path**:
   `/sapi/download/file?action=get&k=<signature>&node=<n>`. The `k=` token **self-authenticates**. Make
   it **absolute** (`https://cloud.o2online.es` + path) and GET it → 200, file bytes,
-  `Content-Disposition`. **Gotcha:** never fetch the relative `/sapi/…` path via an httpx client whose
-  `base_url` ends in `/sapi` — it becomes `/sapi/sapi/download/file`, and the server returns the SPA
-  HTML shell (200), not the file. (`action=export` is a share/zip-link generator, not a direct
-  download.)
+  `Content-Disposition`. **Client hardening:** `o2cloud` requires `https://`, blocks private,
+  loopback, link-local, and off-origin download URLs (SSRF defense), and caps redirects at 3 hops
+  without HTTP downgrade or cross-host `Cookie` forwarding. **Gotcha:** never fetch the relative
+  `/sapi/…` path via an httpx client whose `base_url` ends in `/sapi` — it becomes
+  `/sapi/sapi/download/file`, and the server returns the SPA HTML shell (200), not the file.
+  (`action=export` is a share/zip-link generator, not a direct download.)
 
 ## Mutations (captured via a controlled test upload/delete)
 
@@ -237,6 +242,11 @@ bundle-observed actions awaiting sanitized live HAR evidence:
 ## Local Product HTTP API v1 (separate from SAPI and WebDAV)
 
 `o2cloud serve web` exposes a versioned, loopback-only Product HTTP API under `/api/v1/...` with a
-machine-readable OpenAPI 3.1 document at `GET /api/v1/openapi.json` (protected by a per-session
-`X-O2Cloud-Token` header; zero O2 credentials leave the local backend). It is strictly separated
-from both raw O2 SAPI and the RFC 4918 WebDAV bridge (`o2cloud serve webdav`).
+machine-readable OpenAPI 3.1 document at `GET /api/v1/openapi.json`. It is protected by a
+per-session `X-O2Cloud-Token` header, strict `Host` + exact `Origin` + `Sec-Fetch-Site`
+anti-DNS-rebinding/CSRF checks, per-response cryptographic CSP nonces (no `'unsafe-inline'`), and a
+zero-`innerHTML` DOM; `POST /api/v1/session/import` requires `verify=true` (HTTP 403 in
+`--read-only`, HTTP 400 in read-write). Responses emit allow-listed `to_public_dict()` DTOs
+(`MediaItem`, `Account`, `Plan`, `ShareLink`, `TrashItem`, `Label`), and zero O2 credentials leave
+the local backend. It is strictly separated from both raw O2 SAPI and the RFC 4918 WebDAV bridge
+(`o2cloud serve webdav`).

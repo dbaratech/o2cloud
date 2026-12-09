@@ -62,19 +62,27 @@ is marked `live` and gated behind `O2CLOUD_LIVE=1`; it is skipped by default and
 ## The full gate
 
 ```bash
-uv run ruff check .     # lint
-uv run ruff format --check .
-uv run mypy src         # static typing
-uv run pytest -q        # tests
+uv lock --check                # frozen lockfile consistency
+uv run ruff check .            # lint + Bandit ("S") security rules
+uv run ruff format --check .   # formatting
+uv run mypy src                # static typing (strict, 60 modules)
+uv run pytest -q               # tests (381 passed, 1 skipped live smoke)
 ```
+
+In CI (`.github/workflows/ci.yml`), all GitHub Actions are pinned to 40-character commit SHAs,
+dependencies are installed via `uv sync --frozen`, and a dedicated `security-audit` job runs
+`pip-audit` against `uv export --frozen`. Releases (`.github/workflows/publish.yml`, pinned to
+`ubuntu-24.04`) also generate SLSA build provenance attestations via
+`actions/attest-build-provenance`.
 
 ## Verification evidence categories (combined vs per-platform vs live)
 
-Following [`docs/auditoria-producto.md`](auditoria-producto.md), test results and coverage are
-tracked across four distinct layers — **combined coverage is never conflated with native-OS or live
-O2 certification**:
+Following [`docs/auditoria-producto.md`](auditoria-producto.md) and
+[`docs/auditoria-seguridad.md`](auditoria-seguridad.md), test results and coverage are tracked
+across four distinct layers — **combined coverage is never conflated with native-OS or live O2
+certification**:
 
-1. **Offline unit, integration, contract, benchmark & real-OS primitives (CI & local):**
+1. **Offline unit, integration, contract, benchmark, security & real-OS primitives (CI & local):**
    - HTTP SAPI mocked with `respx`; keyring mocked in-memory (`tests/conftest.py`).
    - Real OS primitives verified in tests: cross-process `subprocess` OS file locks & `SIGKILL`
      recovery (`test_p0_sync.py`), real CLI & UTF-8 MCP `subprocess` pipes
@@ -83,11 +91,21 @@ O2 certification**:
      benchmarks (`test_p1_pagination_jobs.py`), real HTTP/1.1 streaming WebDAV socket/socketpair
      exchanges (`test_p1_flows_webdav_stream.py`), and WCAG/OpenAPI/Unix-socket daemon IPC E2E
      (`test_p2_web_and_desktop.py`).
+   - Dedicated security audit regression suite (`tests/test_security_audit.py`, 31 tests covering
+     all 22 findings `SEC-01` – `SEC-22`): Web Console zero-`innerHTML` & CSP nonces, `Host`/
+     `Origin`/`Sec-Fetch-Site` anti-DNS-rebinding, WebDAV `Host`/sandbox/TLS/64 KiB & 64-prop XML
+     limits/512-entry LRU cache, origin/account isolation, eager profile & autostart hardening,
+     HTTPS/SSRF/redirect bounds, POSIX Unix socket IPC checks, secret redaction, MCP least-privilege
+     flags (`--allow-local-root`, `--allow-share`, `--allow-signed-urls`, `confirm: true`) &
+     Range-streaming `read_text`, symlink & `O_NOFOLLOW` guards, linear-time anti-ReDoS globbing,
+     ANSI/OSC/BiDi & Rich markup sanitization, `argv` warnings, CI supply-chain pinning, and
+     allow-listed `to_public_dict()` DTOs.
 2. **Installed-package smoke (clean wheel/sdist in isolated venv):**
    - Built via `uv build`, installed into a fresh isolated virtualenv outside the repo, and verified
      against `o2cloud --version`, `--help`, `doctor --offline --json`, `mcp --list-tools --json`,
      and parser exit-1 JSON envelopes (automated in `.github/workflows/ci.yml` `package-smoke` job
-     across `ubuntu-24.04`, `macos-14`, `windows-2022`).
+     using `uv sync --frozen` and SHA-40 pinned Actions across `ubuntu-24.04`, `macos-14`,
+     `windows-2022`).
 3. **Native OS & hardware matrix (WSL counts as Linux):**
    - Locally verified on **macOS ARM64 (`darwin`, Python 3.11)**.
    - Pending external certification on native **Linux (`ubuntu-24.04`)**, **Windows 11**,

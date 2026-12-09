@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ._fs_private import precreate_private_file
 from .api.models import DiskUsage, MediaItem
 from .config import DEFAULT_PROFILE, AppConfig, state_dir
 from .errors import ConflictError, NotFoundError, UsageError
@@ -43,6 +44,7 @@ from .pagination import (
     validate_limit,
 )
 from .paths import normalize_remote, remote_join, remote_parent
+from .secrets import normalize_profile
 from .service import (
     _VALID_LS_TYPES,
     _VALID_MEDIA_TYPES,
@@ -147,8 +149,8 @@ class MetadataIndex:
         base_url: str | None = None,
         account_id: str | None = None,
     ) -> None:
-        self.profile = profile
-        self.path = path if path is not None else index_path(profile)
+        self.profile = normalize_profile(profile)
+        self.path = path if path is not None else index_path(self.profile)
         self.base_url = base_url.rstrip("/").lower() if base_url else None
         self.account_id = account_id.strip() if account_id else None
 
@@ -163,9 +165,7 @@ class MetadataIndex:
 
     def _connect(self, *, create: bool = False) -> sqlite3.Connection:
         if create:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with contextlib.suppress(OSError):
-                self.path.parent.chmod(0o700)
+            precreate_private_file(self.path)
         elif not self.path.exists():
             raise NotFoundError(
                 "local metadata index not found — run 'o2cloud index refresh' first",
@@ -700,7 +700,7 @@ class MetadataIndex:
             )
 
         sql = (
-            f"SELECT * FROM entries WHERE {' AND '.join(clauses)} "
+            f"SELECT * FROM entries WHERE {' AND '.join(clauses)} "  # noqa: S608 - fixed ? clauses
             f"ORDER BY {order_sql} LIMIT ? OFFSET ?"
         )
         params.extend([eff_limit + 1, tok.offset])
@@ -815,7 +815,7 @@ class MetadataIndex:
             params.append(query)
 
         sql = (
-            f"SELECT * FROM entries WHERE {' AND '.join(clauses)} "
+            f"SELECT * FROM entries WHERE {' AND '.join(clauses)} "  # noqa: S608 - fixed ? clauses
             "ORDER BY path ASC LIMIT ? OFFSET ?"
         )
         params.extend([eff_limit + 1, tok.offset])
@@ -901,7 +901,10 @@ class MetadataIndex:
             clauses.append("o2_match_sub(name, id, path, ?) = 1")
             params.append(query)
 
-        sql = f"SELECT * FROM entries WHERE {' AND '.join(clauses)} ORDER BY path ASC"
+        sql = (
+            f"SELECT * FROM entries WHERE {' AND '.join(clauses)} "  # noqa: S608 - fixed ? clauses
+            "ORDER BY path ASC"
+        )
         with contextlib.closing(self._connect(create=False)) as conn:
             self._verify_origin_scope(conn)
             self._assert_covered(conn, norm_folder)
@@ -1065,4 +1068,27 @@ def _row_to_item(row: sqlite3.Row) -> MediaItem:
     )
 
 
-__all__ = ["INDEX_SCHEMA_VERSION", "MetadataIndex", "index_path"]
+def build_metadata_index(
+    profile: str,
+    config: AppConfig,
+    *,
+    account_id: str | None = None,
+) -> MetadataIndex:
+    """Build an origin/account-scoped :class:`MetadataIndex` for *profile* and *config*."""
+    from .session import load_session
+
+    norm = normalize_profile(profile)
+    eff_origin = config.base_url.rstrip("/").lower()
+    eff_acct = account_id.strip() if account_id else None
+    if eff_acct is None:
+        meta = load_session(norm)
+        if (
+            meta is not None
+            and meta.account_id
+            and (not meta.base_url or meta.base_url.rstrip("/").lower() == eff_origin)
+        ):
+            eff_acct = meta.account_id.strip() or None
+    return MetadataIndex(norm, base_url=config.base_url, account_id=eff_acct)
+
+
+__all__ = ["INDEX_SCHEMA_VERSION", "MetadataIndex", "build_metadata_index", "index_path"]

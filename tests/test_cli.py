@@ -10,7 +10,8 @@ from typer.testing import CliRunner
 
 from o2cloud import __version__
 from o2cloud.cli import app
-from o2cloud.secrets import SecretStore
+from o2cloud.config import AppConfig
+from o2cloud.secrets import SecretStore, build_secret_store
 
 runner = CliRunner()
 
@@ -147,7 +148,7 @@ def test_login_import_token_persists_and_reports_ok() -> None:
     payload = _json(result.stdout)
     assert payload["ok"] is True
     assert payload["data"]["mode"] == "import-token"
-    assert SecretStore("default").token == TOKEN
+    assert build_secret_store("default", AppConfig()).token == TOKEN
 
 
 def test_login_browser_mode_is_auth_error_without_playwright(monkeypatch) -> None:
@@ -286,7 +287,7 @@ def test_login_import_cookie_cli_json() -> None:
     res = runner.invoke(app, ["login", "--import-cookie", cookie, "--json"])
     assert res.exit_code == 0
     assert _json(res.stdout)["data"]["mode"] == "import-cookie"
-    assert SecretStore("default").cookie == cookie
+    assert build_secret_store("default", AppConfig()).cookie == cookie
 
 
 @respx.mock

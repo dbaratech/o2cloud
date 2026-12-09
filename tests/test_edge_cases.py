@@ -269,7 +269,7 @@ def test_doctor_base_url_mismatch_and_missing_validation_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(browser, "is_available", lambda: False)
-    SecretStore("default").set("cookie", "JSESSIONID=onlysession")
+    SecretStore("default", origin=AppConfig().base_url).set("cookie", "JSESSIONID=onlysession")
     save_session(SessionMetadata(profile="default", base_url="https://other.example.com"))
 
     res = runner.invoke(app, ["doctor", "--offline", "--json"])

@@ -14,7 +14,7 @@ from typing import Any
 import typer
 
 from ..errors import ConflictError, O2CloudError, PartialBatchError, UsageError
-from ..index import MetadataIndex
+from ..index import build_metadata_index
 from ..output import BatchItem, format_bytes, parse_size
 from ..progress import make_transfer_progress
 from ..service import ConflictPolicy, O2CloudService
@@ -106,7 +106,7 @@ def ls(
     max_b = _parse_size_opt(state, "ls", max_size)
     if cache:
         try:
-            idx = MetadataIndex(state.profile)
+            idx = build_metadata_index(state.profile, state.config)
             if limit is not None or cursor is not None:
                 page = idx.list_dir_page(
                     remote,
@@ -653,7 +653,7 @@ def search(
     max_b = _parse_size_opt(state, "search", max_size)
     if cache:
         try:
-            idx = MetadataIndex(state.profile)
+            idx = build_metadata_index(state.profile, state.config)
             if limit is not None or cursor is not None:
                 page = idx.search_page(
                     query,
@@ -736,7 +736,9 @@ def du(
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
     if cache:
         try:
-            usage = MetadataIndex(state.profile).du(remote, max_depth=max_depth)
+            usage = build_metadata_index(state.profile, state.config).du(
+                remote, max_depth=max_depth
+            )
         except O2CloudError as exc:
             emit_fail(state, "du", exc)
             return
@@ -818,7 +820,7 @@ def dedupe(
         )
     if cache:
         try:
-            report = MetadataIndex(state.profile).dedupe(
+            report = build_metadata_index(state.profile, state.config).dedupe(
                 remote, by=by, keep=keep, min_size=min_b, max_size=max_b
             )
         except O2CloudError as exc:

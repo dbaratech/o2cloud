@@ -52,8 +52,8 @@ app = typer.Typer(
         "drive it with stable exit codes.\n\n"
         "[bold]Auth:[/bold] login is federated (Mi O2 OIDC + SMS). Run "
         "[cyan]o2cloud login[/cyan] to authenticate in a browser window (requires the "
-        "[cyan]browser[/cyan] extra), or import a browser session with "
-        "[cyan]o2cloud login --import-cookie '<Cookie header>'[/cyan]; credentials are "
+        "[cyan]browser[/cyan] extra), or import a browser session via stdin with "
+        "[cyan]o2cloud login --import-cookie - --verify[/cyan]; credentials are "
         "stored only in the OS keyring."
     ),
     epilog=(

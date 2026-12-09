@@ -25,7 +25,7 @@ def labels(
     run(
         state,
         "labels",
-        lambda svc: [lbl.model_dump(mode="json") for lbl in svc.list_labels(shared_items=shared)],
+        lambda svc: [lbl.to_public_dict() for lbl in svc.list_labels(shared_items=shared)],
     )
 
 

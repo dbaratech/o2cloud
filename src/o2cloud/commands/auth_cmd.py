@@ -12,10 +12,11 @@ import sys
 
 import typer
 
-from ..auth import oidc
+from ..auth import browser, oidc
+from ..config import AppConfig
 from ..errors import O2CloudError, UsageError
 from ..i18n import t
-from ..secrets import SecretStore
+from ..secrets import SecretStore, clear_all_profile_secrets
 from ..service import O2CloudService
 from ..session import clear_session, save_session
 from ..state import emit_fail, emit_ok
@@ -85,11 +86,19 @@ def login(
             "login",
             UsageError("--import-token and --import-cookie are mutually exclusive"),
         )
-    secrets = SecretStore(state.profile)
     try:
         verified_account_id: str | None = None
         if import_token is not None:
-            raw_token = _read_stdin_secret("token") if import_token == "-" else import_token
+            if import_token != "-":  # noqa: S105 - stdin sentinel, not a credential
+                sys.stderr.write(
+                    "warning: passing --import-token on argv exposes secrets in process lists "
+                    "and shell history; prefer '--import-token -' or O2CLOUD_TOKEN.\n"
+                )
+            raw_token = (
+                _read_stdin_secret("token")
+                if import_token == "-"  # noqa: S105 - stdin sentinel
+                else import_token
+            )
             mode = "import-token"
             if verify:
                 # Validate candidate in memory BEFORE overwriting existing keyring session (P1-06).
@@ -102,11 +111,19 @@ def login(
                 finally:
                     svc.close()
                 verified_account_id = acct.account_id
+            secrets = SecretStore(
+                state.profile, origin=state.config.base_url, account_id=verified_account_id
+            )
             meta = oidc.import_token(state.config, secrets, raw_token, profile=state.profile)
             if verified_account_id:
                 meta.account_id = verified_account_id
                 save_session(meta)
         elif import_cookie is not None:
+            if import_cookie != "-":
+                sys.stderr.write(
+                    "warning: passing --import-cookie on argv exposes secrets in process lists "
+                    "and shell history; prefer '--import-cookie -' or O2CLOUD_COOKIE.\n"
+                )
             raw_cookie = (
                 _read_stdin_secret("cookie header") if import_cookie == "-" else import_cookie
             )
@@ -122,29 +139,56 @@ def login(
                 finally:
                     svc.close()
                 verified_account_id = acct.account_id
+            secrets = SecretStore(
+                state.profile, origin=state.config.base_url, account_id=verified_account_id
+            )
             meta = oidc.import_cookie(state.config, secrets, raw_cookie, profile=state.profile)
             if verified_account_id:
                 meta.account_id = verified_account_id
                 save_session(meta)
         else:
-            meta = oidc.login(
-                state.config,
-                secrets,
-                profile=state.profile,
-                timeout_s=float(timeout),
-                headless=headless,
-            )
             mode = "browser"
-            if verify:
-                svc = build_service(state)
+            if verify and browser.is_available():
+                # Validate browser-harvested cookies in memory BEFORE overwriting stored session!
+                raw_cookie = browser.browser_login(
+                    state.config, timeout_s=float(timeout), headless=headless
+                )
+                cand = _CandidateSecretStore(state.profile)
+                parsed_cookie = oidc.extract_cookie_header(raw_cookie)
+                parsed_tok = oidc.extract_validation_key(parsed_cookie)
+                cand.store_token(parsed_tok, cookie=parsed_cookie)
+                svc = O2CloudService(state.config, cand)
                 try:
                     acct = svc.whoami()
                 finally:
                     svc.close()
                 verified_account_id = acct.account_id
+                secrets = SecretStore(
+                    state.profile, origin=state.config.base_url, account_id=verified_account_id
+                )
+                meta = oidc.import_cookie(state.config, secrets, raw_cookie, profile=state.profile)
                 if verified_account_id:
                     meta.account_id = verified_account_id
                     save_session(meta)
+            else:
+                secrets = SecretStore(state.profile, origin=state.config.base_url)
+                meta = oidc.login(
+                    state.config,
+                    secrets,
+                    profile=state.profile,
+                    timeout_s=float(timeout),
+                    headless=headless,
+                )
+                if verify:
+                    svc = build_service(state)
+                    try:
+                        acct = svc.whoami()
+                    finally:
+                        svc.close()
+                    verified_account_id = acct.account_id
+                    if verified_account_id:
+                        meta.account_id = verified_account_id
+                        save_session(meta)
 
         payload: dict[str, object] = {
             "profile": meta.profile,
@@ -176,7 +220,11 @@ def logout(
 ) -> None:
     """Clear the stored session for the active profile."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
-    SecretStore(state.profile).clear()
+    try:
+        cfg = state.config
+    except O2CloudError:
+        cfg = AppConfig()
+    clear_all_profile_secrets(state.profile, origin=cfg.base_url)
     removed = clear_session(state.profile)
     emit_ok(
         state,
@@ -197,7 +245,7 @@ def whoami(
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
 
     def _op(svc: O2CloudService) -> dict[str, object]:
-        return svc.whoami().model_dump(mode="json", by_alias=True)
+        return svc.whoami().to_public_dict()
 
     run(state, "whoami", _op)
 

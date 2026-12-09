@@ -180,7 +180,11 @@ def test_webdav_mutations_mkcol_put_move_copy_delete() -> None:
     r_mv = dav.handle(
         "MOVE",
         "/note.txt",
-        {"Destination": "http://127.0.0.1:8080/renamed.txt", "Overwrite": "T"},
+        {
+            "Host": "127.0.0.1:8080",
+            "Destination": "http://127.0.0.1:8080/renamed.txt",
+            "Overwrite": "T",
+        },
     )
     assert r_mv.status == 201
 
@@ -312,6 +316,7 @@ def test_webdav_edge_cases_error_mapping_and_range_parsing(monkeypatch: object) 
             "--port",
             "9090",
             "--allow-remote",
+            "--allow-insecure-http",
             "--auth-user",
             "lan",
             "--auth-password",

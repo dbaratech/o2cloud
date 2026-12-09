@@ -129,7 +129,7 @@ class TrashApi:
                     "pass --type folder|file|picture|video|audio",
                     detail={
                         "id": str(item_id),
-                        "candidates": [m.model_dump(mode="json") for m in matches],
+                        "candidates": [m.to_public_dict() for m in matches],
                     },
                 )
             if matches:

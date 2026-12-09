@@ -195,7 +195,7 @@ def test_p1_03_mcp_schema_validation_batch_iserror_and_parity_tools(tmp_path: Pa
         return_value=httpx.Response(200, content=b"\x89PNG\x00\x01")
     )
 
-    srv = McpServer(_factory, allow_write=True)
+    srv = McpServer(_factory, allow_write=True, allowed_local_roots=[tmp_path])
 
     # Strict schema validation BEFORE hitting disk or SAPI!
     assert srv.call_tool("o2cloud_ls", {"unknown_extra": 1})["isError"] is True

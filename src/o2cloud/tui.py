@@ -41,7 +41,7 @@ from rich.text import Text
 
 from .api.models import MediaItem
 from .errors import AuthError, NetworkError, O2CloudError
-from .output import format_bytes
+from .output import format_bytes, sanitize_terminal_text
 from .paths import normalize_remote, remote_basename, remote_join, remote_parent
 
 SortField = Literal["size", "name", "date"]
@@ -383,7 +383,9 @@ class TuiState:
 
     def record_error(self, prefix: str, exc: Exception) -> None:
         """Record an error cleanly while preserving cursor focus and recovery guidance."""
-        msg = exc.message if isinstance(exc, O2CloudError) else str(exc)
+        from .logging import redact
+
+        msg = redact(exc.message if isinstance(exc, O2CloudError) else str(exc))
         self.last_error = msg
         self.recovery_hint = _recovery_hint_for_error(exc)
         self.status_message = f"{prefix}: {msg}"
@@ -698,7 +700,8 @@ def render_tui(state: TuiState, *, width: int = 100) -> RenderableType:
     header = Text()
     header.append("o2cloud TUI ", style="bold cyan")
     header.append(f"{' '.join(badges)} ", style="dim")
-    header.append(f"{cur.path} ", style="bold white")
+    safe_cur_path = sanitize_terminal_text(cur.path)
+    header.append(f"{safe_cur_path} ", style="bold white")
     if compact:
         header.append(f"({format_bytes(cur.recursive_bytes)} · {order})", style="green")
     else:
@@ -709,7 +712,10 @@ def render_tui(state: TuiState, *, width: int = 100) -> RenderableType:
         )
     if state.filter_mode or state.filter_text:
         cursor = "▌" if state.filter_mode else ""
-        header.append(f"  filter: /{state.filter_text}{cursor}", style="bold yellow")
+        header.append(
+            f"  filter: /{sanitize_terminal_text(state.filter_text)}{cursor}",
+            style="bold yellow",
+        )
 
     # --- Main ncdu table (responsive down to 48 cols) ---------------------
     table = Table(expand=True, box=None, pad_edge=False)
@@ -745,7 +751,8 @@ def render_tui(state: TuiState, *, width: int = 100) -> RenderableType:
             bar = _usage_bar(frac, width=10)
             pct = f"{frac * 100:5.1f}%"
             badge = _TYPE_BADGES.get(node.mediatype, "file")
-            label = f"{node.name}/" if node.is_dir else node.name
+            safe_name = sanitize_terminal_text(node.name)
+            label = Text(f"{safe_name}/" if node.is_dir else safe_name)
             row_style = "bold reverse cyan" if is_sel else ("bold blue" if node.is_dir else "")
             marker = "▸" if is_sel else " "
             if not compact and not medium:
@@ -781,7 +788,7 @@ def render_tui(state: TuiState, *, width: int = 100) -> RenderableType:
         Panel(header, border_style="cyan", padding=(0, 1)),
         Panel(
             table,
-            title=f"{cur.path} ({len(items)} items)",
+            title=Text(f"{safe_cur_path} ({len(items)} items)"),
             subtitle=subtitle,
             border_style="blue",
             padding=(0, 1),
@@ -793,10 +800,11 @@ def render_tui(state: TuiState, *, width: int = 100) -> RenderableType:
         sel = state.selected_node()
         if sel is not None:
             info = Text()
-            info.append(f"Name: {sel.name}\n", style="bold")
-            info.append(f"Path: {sel.path}\n")
+            info.append(f"Name: {sanitize_terminal_text(sel.name)}\n", style="bold")
+            info.append(f"Path: {sanitize_terminal_text(sel.path)}\n")
             info.append(
-                f"ID: {sel.item_id or '-'}   Type: {sel.mediatype}   "
+                f"ID: {sanitize_terminal_text(sel.item_id or '-')}   "
+                f"Type: {sanitize_terminal_text(sel.mediatype)}   "
                 f"Size: {format_bytes(sel.recursive_bytes)}"
             )
             if sel.is_dir:
@@ -804,7 +812,7 @@ def render_tui(state: TuiState, *, width: int = 100) -> RenderableType:
                     f"   Contents: {sel.recursive_files} files, {sel.recursive_folders} folders"
                 )
             else:
-                info.append(f"   ETag: {sel.etag or '-'}")
+                info.append(f"   ETag: {sanitize_terminal_text(sel.etag or '-')}")
             if sel.date is not None:
                 info.append(f"   Modified: {format_tui_timestamp(sel.date)}")
             parts.append(Panel(info, title="Inspector", border_style="magenta", padding=(0, 1)))
@@ -839,9 +847,9 @@ def render_tui(state: TuiState, *, width: int = 100) -> RenderableType:
         else ("bold yellow" if state.busy_action else "dim")
     )
     footer_text = Text()
-    footer_text.append(state.status_message + "\n", style=footer_style)
+    footer_text.append(sanitize_terminal_text(state.status_message) + "\n", style=footer_style)
     if state.recovery_hint:
-        footer_text.append(f"Next: {state.recovery_hint}\n", style="yellow")
+        footer_text.append(f"Next: {sanitize_terminal_text(state.recovery_hint)}\n", style="yellow")
     footer_text.append(_footer_hints(state, compact=compact), style="dim")
     parts.append(Panel(footer_text, border_style="dim", padding=(0, 1)))
     return Group(*parts)
@@ -857,14 +865,14 @@ def render_tui_plain(state: TuiState) -> str:
         f"{state.source_label}:{state.cache_status}" if state.cache_status else state.source_label
     )
     lines: list[str] = [
-        f"o2cloud TUI snapshot | profile={state.profile} | source={source} | "
-        f"mode={'read-only' if state.read_only else 'read-write'}",
-        f"Path: {cur.path} | Total: {format_bytes(cur.recursive_bytes)} | "
+        f"o2cloud TUI snapshot | profile={sanitize_terminal_text(state.profile)} | "
+        f"source={source} | mode={'read-only' if state.read_only else 'read-write'}",
+        f"Path: {sanitize_terminal_text(cur.path)} | Total: {format_bytes(cur.recursive_bytes)} | "
         f"Files: {cur.recursive_files} | Folders: {cur.recursive_folders} | "
         f"Sort: {state.sort_by} {'desc' if state.reverse else 'asc'}",
     ]
     if state.filter_text:
-        lines.append(f"Filter: /{state.filter_text}")
+        lines.append(f"Filter: /{sanitize_terminal_text(state.filter_text)}")
     lines.append("")
 
     if not items:
@@ -874,18 +882,19 @@ def render_tui_plain(state: TuiState) -> str:
         for idx, node in enumerate(items):
             marker = "*" if idx == state.selected_index else " "
             pct = (node.recursive_bytes / parent_bytes * 100.0) if parent_bytes > 0 else 0.0
-            kind = "dir" if node.is_dir else (node.mediatype or "file")
-            label = f"{node.name}/" if node.is_dir else node.name
+            kind = sanitize_terminal_text("dir" if node.is_dir else (node.mediatype or "file"))
+            safe_name = sanitize_terminal_text(node.name)
+            label = f"{safe_name}/" if node.is_dir else safe_name
             modified = format_tui_timestamp(node.date) if node.date is not None else "-"
             lines.append(
                 f"{marker} {idx + 1}. {label} | {kind} | "
                 f"{format_bytes(node.recursive_bytes)} ({pct:.1f}%) | "
-                f"modified={modified} | id={node.item_id or '-'}"
+                f"modified={modified} | id={sanitize_terminal_text(node.item_id or '-')}"
             )
     lines.append("")
-    lines.append(f"Status: {state.status_message}")
+    lines.append(f"Status: {sanitize_terminal_text(state.status_message)}")
     if state.recovery_hint:
-        lines.append(f"Next: {state.recovery_hint}")
+        lines.append(f"Next: {sanitize_terminal_text(state.recovery_hint)}")
     lines.append(
         "Note: --snapshot --plain renders a single non-interactive frame without raw terminal mode."
     )

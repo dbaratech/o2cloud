@@ -114,7 +114,14 @@ def test_mcp_stdio_tools_and_resources_roundtrip(tmp_path: Path) -> None:
         return_value=_ok({"folder": {"id": 9, "name": "NewDir", "parentid": 1}})
     )
 
-    srv = McpServer(_factory, allow_write=True, allow_delete=True)
+    srv = McpServer(
+        _factory,
+        allow_write=True,
+        allow_delete=True,
+        allow_share=True,
+        allow_signed_urls=True,
+        allowed_local_roots=[tmp_path],
+    )
     requests = [
         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
         json.dumps(
@@ -303,7 +310,14 @@ def test_mcp_all_read_write_delete_and_offline_index_tools(tmp_path: Path) -> No
     respx.post(f"{SAPI}/link/folder").mock(return_value=_ok({"id": "sf1", "url": "https://s/f1"}))
     respx.post(f"{SAPI}/media/trash").mock(return_value=_ok({"entries": []}))
 
-    srv = McpServer(_factory, allow_write=True, allow_delete=True)
+    srv = McpServer(
+        _factory,
+        allow_write=True,
+        allow_delete=True,
+        allow_share=True,
+        allow_signed_urls=True,
+        allowed_local_roots=[tmp_path],
+    )
 
     # Read tools
     assert srv.call_tool("o2cloud_whoami", {})["isError"] is False

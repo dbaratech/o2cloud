@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import ssl
 import sys
+from pathlib import Path
 
 import typer
 
@@ -76,7 +78,27 @@ def serve_webdav(
     allow_remote: bool = typer.Option(
         False,
         "--allow-remote",
-        help="Explicitly allow non-loopback bind (requires --auth-user and --auth-password).",
+        help=(
+            "Explicitly allow non-loopback bind (requires --auth-user and O2CLOUD_WEBDAV_PASSWORD)."
+        ),
+    ),
+    tls_cert: Path | None = typer.Option(
+        None,
+        "--tls-cert",
+        help="PEM TLS certificate file for HTTPS WebDAV (requires --tls-key).",
+    ),
+    tls_key: Path | None = typer.Option(
+        None,
+        "--tls-key",
+        help="PEM TLS private key file for HTTPS WebDAV (requires --tls-cert).",
+    ),
+    allow_insecure_http: bool = typer.Option(
+        False,
+        "--allow-insecure-http",
+        help=(
+            "Explicitly permit plaintext HTTP when using --allow-remote "
+            "without --tls-cert/--tls-key."
+        ),
     ),
     json: bool = JSON_OPT,
     verbose: bool = VERBOSE_OPT,
@@ -100,6 +122,11 @@ def serve_webdav(
             emit_fail(state, "serve webdav", exc)
             return
 
+    if auth_password is not None:
+        sys.stderr.write(
+            "warning: passing --auth-password on argv exposes secrets in process lists "
+            "and shell history; prefer setting O2CLOUD_WEBDAV_PASSWORD.\n"
+        )
     resolved_password = (
         auth_password if auth_password is not None else os.environ.get("O2CLOUD_WEBDAV_PASSWORD")
     )
@@ -108,11 +135,20 @@ def serve_webdav(
             state,
             "serve webdav",
             UsageError(
-                "both --auth-user and --auth-password (or O2CLOUD_WEBDAV_PASSWORD) "
+                "both --auth-user and O2CLOUD_WEBDAV_PASSWORD (or --auth-password) "
                 "are required together"
             ),
         )
 
+    if (tls_cert is None) != (tls_key is None):
+        emit_fail(
+            state,
+            "serve webdav",
+            UsageError("--tls-cert and --tls-key must be provided together"),
+        )
+        return
+
+    use_tls = tls_cert is not None and tls_key is not None
     is_loopback = host in ("127.0.0.1", "localhost", "::1")
     if not is_loopback and (not allow_remote or not auth_user or not resolved_password):
         emit_fail(
@@ -120,13 +156,29 @@ def serve_webdav(
             "serve webdav",
             UsageError(
                 f"refusing to bind WebDAV to non-loopback host {host!r} without --allow-remote "
-                "AND --auth-user/--auth-password (use a TLS reverse proxy for LAN/remote access)",
+                "AND --auth-user/O2CLOUD_WEBDAV_PASSWORD (use --tls-cert/--tls-key or a TLS proxy)",
                 detail={
                     "host": host,
-                    "requires": ["--allow-remote", "--auth-user", "--auth-password"],
+                    "requires": ["--allow-remote", "--auth-user", "O2CLOUD_WEBDAV_PASSWORD"],
                 },
             ),
         )
+        return
+
+    if not is_loopback and not use_tls and not allow_insecure_http:
+        emit_fail(
+            state,
+            "serve webdav",
+            UsageError(
+                f"refusing plaintext HTTP WebDAV on non-loopback host {host!r}; "
+                "pass --tls-cert/--tls-key (recommended) or explicitly pass --allow-insecure-http",
+                detail={
+                    "host": host,
+                    "requires": ["--tls-cert", "--tls-key"],
+                },
+            ),
+        )
+        return
 
     max_body_bytes = DEFAULT_MAX_BODY_BYTES
     if max_body_size is not None:
@@ -147,13 +199,25 @@ def serve_webdav(
         bwlimit_bytes_per_sec=bw_bytes,
         max_body_bytes=max_body_bytes,
         max_concurrent_transfers=max_concurrent,
+        allow_remote=allow_remote,
     )
     server = create_webdav_server(dav_app, host=host, port=port)
+    if use_tls and tls_cert is not None and tls_key is not None:
+        try:
+            tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls_ctx.load_cert_chain(certfile=str(tls_cert), keyfile=str(tls_key))
+            server.socket = tls_ctx.wrap_socket(server.socket, server_side=True)
+        except OSError as exc:
+            server.server_close()
+            emit_fail(state, "serve webdav", UsageError(f"failed to load TLS cert/key: {exc}"))
+            return
+    scheme = "https" if use_tls else "http"
     mode = dav_app.capability_profile
     sys.stderr.write(
-        f"o2cloud WebDAV listening on http://{host}:{port}/ "
+        f"o2cloud WebDAV listening on {scheme}://{host}:{port}/ "
         f"(profile={state.profile}, mode={mode}, cache_ttl={cache_ttl}s)\n"
-        f"rclone hint: rclone lsd :webdav: --webdav-url http://{host}:{port}/ "
+        f"rclone hint: rclone lsd :webdav: --webdav-url {scheme}://{host}:{port}/ "
         "--webdav-vendor other\n"
     )
     sys.stderr.flush()

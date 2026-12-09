@@ -9,6 +9,7 @@ from __future__ import annotations
 import builtins
 import contextlib
 import json
+import logging
 import os
 import secrets
 import tempfile
@@ -287,8 +288,10 @@ class JobStore:
     """Filesystem-backed durable job & event store isolated per profile."""
 
     def __init__(self, profile: str = DEFAULT_PROFILE, *, root: Path | None = None) -> None:
-        self.profile = profile
-        self.root = root if root is not None else jobs_dir(profile)
+        from .secrets import normalize_profile
+
+        self.profile = normalize_profile(profile)
+        self.root = root if root is not None else jobs_dir(self.profile)
 
     def _job_path(self, job_id: str) -> Path:
         safe = "".join(c for c in job_id if c.isalnum() or c in ("-", "_"))
@@ -298,6 +301,8 @@ class JobStore:
 
     def _events_path(self, job_id: str) -> Path:
         safe = "".join(c for c in job_id if c.isalnum() or c in ("-", "_"))
+        if not safe or safe != job_id:
+            raise UsageError(f"invalid job id {job_id!r}")
         return self.root / f"{safe}.events.jsonl"
 
     def create(
@@ -377,7 +382,8 @@ class JobStore:
             for path in sorted(self.root.glob("*.json"), reverse=True):
                 try:
                     rec = JobRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
-                except Exception:
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    logging.getLogger(__name__).debug("skipping unreadable job %s: %s", path, exc)
                     continue
                 if state is not None and rec.state != state:
                     continue
@@ -473,20 +479,23 @@ class JobStore:
         item_key: str | None = None,
         detail: str = "session expired (401)",
     ) -> JobRecord:
+        from .logging import redact
+
+        safe_detail = redact(detail)
         job = self.get(job_id)
         if item_key is not None:
             for item in job.items:
                 if item.item_key == item_key:
                     item.status = "needs_session"
                     item.error_code = "auth"
-                    item.error_message = detail
+                    item.error_message = safe_detail
                     item.updated_at = _utc_now_iso()
                     break
         job.state = "needs_session"
-        job.error = {"code": "auth", "message": detail}
+        job.error = {"code": "auth", "message": safe_detail}
         job.next_action = f"Run 'o2cloud login' then 'o2cloud jobs retry {job.job_id}'."
         self.save(job)
-        self.append_event(job_id, "needs_session", {"item_key": item_key, "message": detail})
+        self.append_event(job_id, "needs_session", {"item_key": item_key, "message": safe_detail})
         return job
 
     def resolve_conflict(
@@ -621,8 +630,10 @@ class PlanStore:
     """Persist and validate applicable plans by ``plan_id``."""
 
     def __init__(self, profile: str = DEFAULT_PROFILE, *, root: Path | None = None) -> None:
-        self.profile = profile
-        self.root = root if root is not None else plans_dir(profile)
+        from .secrets import normalize_profile
+
+        self.profile = normalize_profile(profile)
+        self.root = root if root is not None else plans_dir(self.profile)
 
     def _plan_path(self, plan_id: str) -> Path:
         safe = "".join(c for c in plan_id if c.isalnum() or c in ("-", "_"))

@@ -1200,9 +1200,9 @@ class O2CloudService:
                 )
 
             tasks = [plan_slots[idx] for idx in pending_indices]
-            assert all(isinstance(t, tuple) for t in tasks)
+            tuple_tasks = [t for t in tasks if isinstance(t, tuple)]
             with ThreadPoolExecutor(max_workers=jobs) as pool:
-                results = list(pool.map(_run_upload, [t for t in tasks if isinstance(t, tuple)]))
+                results = list(pool.map(_run_upload, tuple_tasks))
             for idx, res in zip(pending_indices, results, strict=True):
                 plan_slots[idx] = res
 
@@ -1621,7 +1621,28 @@ class O2CloudService:
                     )
                 ]
             target_root = local_dest / folder_name
+            if classify_local_entry(target_root) in ("symlink", "reparse_point"):
+                return [
+                    BatchItem.failed(
+                        remote_dir,
+                        UsageError("refusing to write through a symlink destination directory"),
+                    )
+                ]
+            if not target_root.resolve().is_relative_to(local_dest.resolve()):
+                return [
+                    BatchItem.failed(
+                        remote_dir,
+                        UsageError("refusing to write outside the destination directory"),
+                    )
+                ]
         else:
+            if classify_local_entry(local_dest) in ("symlink", "reparse_point"):
+                return [
+                    BatchItem.failed(
+                        remote_dir,
+                        UsageError("refusing to write through a symlink destination directory"),
+                    )
+                ]
             target_root = local_dest
 
         try:
@@ -1673,7 +1694,16 @@ class O2CloudService:
             if entry.mediatype == "folder":
                 if exclude and is_excluded(rel + "/_", exclude):
                     continue
-                sub_dir = (resolved_root / Path(*rel_parts)).resolve()
+                raw_sub = resolved_root / Path(*rel_parts)
+                if classify_local_entry(raw_sub) in ("symlink", "reparse_point"):
+                    items.append(
+                        BatchItem.failed(
+                            full_path,
+                            UsageError("refusing to write through a symlink subdirectory"),
+                        )
+                    )
+                    continue
+                sub_dir = raw_sub.resolve()
                 if not sub_dir.is_relative_to(resolved_root):
                     items.append(
                         BatchItem.failed(
@@ -1855,7 +1885,10 @@ class O2CloudService:
                 path=str(dest),
                 bytes=detail.size,
             )
-        assert detail.url is not None
+        if detail.url is None:
+            return BatchItem.failed(
+                remote_label, ServerError(f"download URL missing for {remote_label}")
+            )
         try:
             cb = on_file_progress(f"↓ {name}", detail.size) if on_file_progress else None
             written = self._client.stream_download_url(
@@ -1922,12 +1955,37 @@ class O2CloudService:
             name = remote_basename(remote)
         if local_dest.is_dir():
             root = local_dest.resolve()
-            dest = root / name
+            pf = preflight_local_path(
+                root,
+                [name],
+                remote_path=remote,
+                item_id=detail.id,
+                profile="windows_ntfs",
+                auto_map=(policy is ConflictPolicy.RENAME),
+            )
+            if not pf.ok or pf.target_path is None:
+                return BatchItem.failed(
+                    remote,
+                    UsageError(
+                        "; ".join(i.message for i in pf.issues)
+                        or "refusing to write invalid or out-of-root filename"
+                    ),
+                )
+            dest = pf.target_path
+            name = dest.name
+            if classify_local_entry(dest) in ("symlink", "reparse_point"):
+                return BatchItem.failed(
+                    remote, UsageError("refusing to overwrite symlink destination")
+                )
             if dest.resolve().parent != root:
                 return BatchItem.failed(
                     remote, UsageError("refusing to write outside the destination directory")
                 )
         else:
+            if classify_local_entry(local_dest) in ("symlink", "reparse_point"):
+                return BatchItem.failed(
+                    remote, UsageError("refusing to overwrite symlink destination")
+                )
             dest = local_dest
         reserved = False
         if reservations is not None:
@@ -1953,7 +2011,8 @@ class O2CloudService:
                 path=str(dest),
                 bytes=detail.size,
             )
-        assert detail.url is not None
+        if detail.url is None:
+            return BatchItem.failed(remote, ServerError(f"download URL missing for {remote}"))
         try:
             cb = on_file_progress(f"↓ {name}", detail.size) if on_file_progress else None
             written = self._client.stream_download_url(
@@ -2236,7 +2295,10 @@ class O2CloudService:
                 "sha256": lhash,
             }
 
-        if local.is_file():
+        local_kind = classify_local_entry(local)
+        if local_kind in ("symlink", "reparse_point", "special"):
+            raise UsageError(f"refusing to verify symlink or special local entry: {local}")
+        if local_kind == "file":
             local_size = local.stat().st_size
             item = self.stat(remote)
             if item.mediatype == "folder":
@@ -2285,14 +2347,24 @@ class O2CloudService:
                 "items": [rec],
             }
 
-        # Directory verification.
+        # Directory verification (explicit non-symlink walk using classify_local_entry).
         local_files: dict[str, tuple[Path, int]] = {}
-        for path in sorted(local.rglob("*")):
-            if path.is_file():
-                rel = path.relative_to(local).as_posix()
-                if _is_internal_temp_file(rel) or (exclude and is_excluded(rel, exclude)):
-                    continue
-                local_files[rel] = (path, path.stat().st_size)
+        walk_stack: list[Path] = [local]
+        while walk_stack:
+            cur_dir = walk_stack.pop()
+            try:
+                children = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+            for child in children:
+                kind = classify_local_entry(child)
+                if kind == "dir":
+                    walk_stack.append(child)
+                elif kind == "file":
+                    rel = child.relative_to(local).as_posix()
+                    if _is_internal_temp_file(rel) or (exclude and is_excluded(rel, exclude)):
+                        continue
+                    local_files[rel] = (child, child.stat().st_size)
 
         prefix = norm.rstrip("/")
         remote_items: dict[str, MediaItem] = {}

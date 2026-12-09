@@ -30,6 +30,7 @@ Silent mobile-app OAuth2 refresh was evaluated and ruled out in ``docs/apk-analy
 
 from __future__ import annotations
 
+import hmac
 import re
 import secrets as _secrets
 import urllib.parse
@@ -107,7 +108,7 @@ def parse_redirect(redirect_url: str, *, expected_state: str) -> str:
     parsed = urllib.parse.urlparse(redirect_url)
     qs = urllib.parse.parse_qs(parsed.query)
     returned_state = (qs.get("state") or [""])[0]
-    if returned_state != expected_state:
+    if not hmac.compare_digest(returned_state, expected_state):
         from ..errors import AuthError
 
         raise AuthError("OIDC state mismatch — possible CSRF/replay; aborting login")
@@ -183,11 +184,16 @@ def extract_cookie_header(raw: str) -> str:
     # Strip a leading "Cookie:" label.
     label = re.match(r"(?i)cookie:\s*(.+)", text, flags=re.DOTALL)
     if label:
-        text = label.group(1).splitlines()[0].strip()
+        text = label.group(1).strip()
+    if any(ch in text for ch in ("\r", "\n", "\x00")):
+        raise AuthError("cookie header must not contain CR, LF, or NUL characters")
     # A cookie-pairs string (name=value; …): keep it verbatim if it carries a key.
     if re.search(r"[^\s=;]+=[^;]+", text):
         extract_validation_key(text)  # raises AuthError if no validationKey present
-        return text.rstrip(";").strip()
+        result = text.rstrip(";").strip()
+        if any(ch in result for ch in ("\r", "\n", "\x00")):
+            raise AuthError("cookie header must not contain CR, LF, or NUL characters")
+        return result
     # Otherwise treat it as a bare key.
     key = extract_validation_key(text)
     return f"validationKey={key}"

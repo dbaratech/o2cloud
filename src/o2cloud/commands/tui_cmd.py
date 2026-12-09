@@ -11,7 +11,7 @@ import typer
 from rich.console import Console
 
 from ..errors import O2CloudError, UsageError
-from ..index import MetadataIndex
+from ..index import build_metadata_index
 from ..service import ConflictPolicy, O2CloudService
 from ..state import emit_fail
 from ..tui import (
@@ -105,7 +105,7 @@ def tui(
     def _load_tree() -> TuiNode:
         nonlocal cache_status
         if cache:
-            idx = MetadataIndex(state.profile)
+            idx = build_metadata_index(state.profile, state.config)
             cov = idx.coverage(remote)
             cache_status = str(cov.get("state") or "") or None
             entries = idx.list_entries(remote, recursive=True)

@@ -27,7 +27,7 @@ from o2cloud.daemon import (
 from o2cloud.desktop import DesktopController, open_folder_command
 from o2cloud.errors import ConflictError
 from o2cloud.jobs import JobItem, JobStore
-from o2cloud.secrets import SecretStore
+from o2cloud.secrets import SecretStore, build_secret_store
 from o2cloud.service import O2CloudService
 from o2cloud.web_api import LocalWebApp, build_openapi_spec, create_web_server
 
@@ -44,7 +44,8 @@ def _ok(data: dict) -> httpx.Response:
 
 
 def _make_svc() -> O2CloudService:
-    return O2CloudService(AppConfig(), SecretStore("default"))
+    cfg = AppConfig()
+    return O2CloudService(cfg, build_secret_store("default", cfg))
 
 
 def test_p2_02_web_console_security_wcag_accessibility_and_openapi() -> None:

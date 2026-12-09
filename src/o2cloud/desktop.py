@@ -21,10 +21,12 @@ from .auth.oidc import extract_cookie_header, extract_validation_key
 from .config import DEFAULT_PROFILE, AppConfig, load_config
 from .daemon import SyncPairConfig, UserDaemon, set_autostart_enabled
 from .errors import AuthError, O2CloudError, UsageError
+from .fs_mapping import classify_local_entry
 from .jobs import ConflictChoice, JobStore
-from .secrets import SecretStore
+from .logging import redact
+from .secrets import SecretStore, build_secret_store, normalize_profile
 from .service import O2CloudService
-from .session import SessionMetadata, save_session
+from .session import SessionMetadata, load_session, save_session, verify_session_scope
 
 
 @dataclass(frozen=True)
@@ -80,14 +82,19 @@ class TrayMenuModel:
 
 
 def open_folder_command(path: Path, *, platform_name: str | None = None) -> list[str]:
-    """Return the native OS command to reveal *path* in Finder / Explorer / File Manager."""
+    """Return the native OS command to reveal real directory *path* in the file manager."""
+    if classify_local_entry(path) != "dir":
+        raise UsageError(
+            f"refusing to open non-directory path: {path}",
+            detail={"path": str(path)},
+        )
     plat = (platform_name or sys.platform).lower()
     target = str(path.resolve())
     if plat.startswith("darwin"):
-        return ["open", target]
+        return ["open", "--", target]
     if plat.startswith("win"):
         return ["explorer", target]
-    return ["xdg-open", target]
+    return ["xdg-open", "--", target]
 
 
 class DesktopController:
@@ -102,22 +109,29 @@ class DesktopController:
         secrets_store: SecretStore | None = None,
         folder_launcher: Callable[[list[str]], int] | None = None,
     ) -> None:
-        self.profile = profile
-        self.config = config if config is not None else load_config(profile)
-        self.secrets_store = secrets_store if secrets_store is not None else SecretStore(profile)
+        self.profile = normalize_profile(profile)
+        self.config = config if config is not None else load_config(self.profile)
+        self._custom_secrets = secrets_store is not None
+        self.secrets_store = (
+            secrets_store
+            if secrets_store is not None
+            else build_secret_store(self.profile, self.config)
+        )
         self._service_factory = service_factory
         self._folder_launcher = folder_launcher
         self.daemon = UserDaemon(
-            profile=profile,
+            profile=self.profile,
             service_factory=service_factory,
             config=self.config,
         )
-        self.account_label = f"profile:{profile} (disconnected)"
+        self.account_label = f"profile:{self.profile} (disconnected)"
         self.notifications: list[DesktopNotification] = []
 
     def _make_service(self) -> O2CloudService:
         if self._service_factory is not None:
             return self._service_factory()
+        if not self.secrets_store.is_env_injected:
+            verify_session_scope(load_session(self.profile), expected_base_url=self.config.base_url)
         return O2CloudService(self.config, self.secrets_store)
 
     def refresh_account_status(self) -> dict[str, Any]:
@@ -132,14 +146,15 @@ class DesktopController:
                 self.daemon.last_error = None
             return {
                 "connected": True,
-                "account": acct.model_dump(mode="json", by_alias=True),
+                "account": acct.to_public_dict(),
                 "account_label": self.account_label,
             }
         except AuthError as exc:
+            safe_msg = redact(exc.message)
             self.daemon.last_status = "needs_session"
-            self.daemon.last_error = exc.message
+            self.daemon.last_error = safe_msg
             self.account_label = f"profile:{self.profile} (session expired)"
-            return {"connected": False, "state": "needs_session", "error": exc.message}
+            return {"connected": False, "state": "needs_session", "error": safe_msg}
         finally:
             svc.close()
 
@@ -186,6 +201,10 @@ class DesktopController:
             finally:
                 probe.close()
 
+        if not self._custom_secrets:
+            self.secrets_store = SecretStore(
+                self.profile, origin=self.config.base_url, account_id=acct_id
+            )
         self.secrets_store.store_token(token, cookie=cookie_header)
         save_session(
             SessionMetadata(
@@ -310,7 +329,7 @@ class DesktopController:
         if self._folder_launcher is not None:
             rc = self._folder_launcher(cmd)
         else:  # pragma: no cover - GUI shell launch
-            rc = subprocess.Popen(cmd).pid
+            rc = subprocess.Popen(cmd).pid  # noqa: S603 - validated OS launcher + real dir + '--'
         return {"command": cmd, "target": str(target), "launched": rc >= 0}
 
     def toggle_autostart(self, enabled: bool, *, target_dir: Path | None = None) -> dict[str, Any]:

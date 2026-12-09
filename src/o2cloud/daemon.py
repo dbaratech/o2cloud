@@ -13,8 +13,11 @@ import hashlib
 import hmac
 import json
 import os
+import plistlib
 import secrets
+import shutil
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -28,14 +31,76 @@ from . import __version__
 from .config import DEFAULT_PROFILE, AppConfig, load_config, state_dir
 from .errors import AuthError, ConflictError, NotFoundError, O2CloudError, UsageError
 from .jobs import VALID_CONFLICT_CHOICES, ConflictChoice, JobStore
-from .logging import get_logger
-from .secrets import SecretStore
+from .logging import get_logger, redact
+from .secrets import build_secret_store, normalize_profile
 from .service import O2CloudService
+from .session import load_session, verify_session_scope
 from .sync import ConflictResolution, SyncDirection, SyncEngine
 
 _log = get_logger()
 
 IPC_PROTOCOL_VERSION = 1
+_UMASK_LOCK = threading.Lock()
+
+
+def _fallback_socket_dir() -> Path:
+    """Return a user-private runtime directory for short Unix socket paths."""
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        cand = Path(xdg) / "o2cloud"
+        if len(str(cand).encode("utf-8")) <= 76:
+            return cand
+    return Path(tempfile.gettempdir()) / f"o2cloud-{uid}"
+
+
+def _ensure_private_dir(path: Path) -> None:
+    """Create *path* and fail-closed unless it is a real user-owned ``0700`` directory."""
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise O2CloudError(f"failed to create private directory {path}: {exc}") from exc
+    if sys.platform == "win32" or not hasattr(os, "getuid"):  # pragma: no cover
+        return
+    uid = os.getuid()
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise O2CloudError(f"failed to inspect private directory {path}: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise O2CloudError(f"refusing to use non-directory or symlink path: {path}")
+    if st.st_uid != uid:
+        raise O2CloudError(f"refusing to use directory not owned by current user: {path}")
+    if (st.st_mode & 0o077) != 0:
+        try:
+            os.chmod(path, 0o700)
+            st = os.lstat(path)
+        except OSError as exc:
+            raise O2CloudError(
+                f"failed to tighten permissions on private directory {path}: {exc}"
+            ) from exc
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077) != 0:
+            raise O2CloudError(f"private directory failed security verification: {path}")
+
+
+def _safe_unlink_socket(sock_path: Path) -> None:
+    """Remove an existing Unix domain socket only after verifying type and ownership."""
+    try:
+        st = os.lstat(sock_path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise O2CloudError(f"failed to inspect socket path {sock_path}: {exc}") from exc
+    if not stat.S_ISSOCK(st.st_mode):
+        raise O2CloudError(f"refusing to unlink non-socket path: {sock_path}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise O2CloudError(f"refusing to unlink socket not owned by current user: {sock_path}")
+    try:
+        sock_path.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise O2CloudError(f"failed to remove stale socket {sock_path}: {exc}") from exc
 
 
 def daemon_lock_path(profile: str = DEFAULT_PROFILE) -> Path:
@@ -51,10 +116,8 @@ def daemon_socket_path(profile: str = DEFAULT_PROFILE) -> Path:
     preferred = state_dir(profile) / "daemon.sock"
     if len(str(preferred).encode("utf-8")) <= 96:
         return preferred
-    uid = os.getuid() if hasattr(os, "getuid") else 0
     digest = hashlib.sha256(str(preferred).encode("utf-8")).hexdigest()[:12]
-    runtime_dir = Path(tempfile.gettempdir()) / f"o2cloud-{uid}"
-    return runtime_dir / f"{digest}.sock"
+    return _fallback_socket_dir() / f"{digest}.sock"
 
 
 @dataclass
@@ -201,13 +264,20 @@ class UserDaemon:
     _bound_socket: Path | None = field(default=None, init=False, repr=False)
     _ipc_thread: threading.Thread | None = field(default=None, init=False, repr=False)
 
+    def __post_init__(self) -> None:
+        self.profile = normalize_profile(self.profile)
+
     def _effective_config(self) -> AppConfig:
         return self.config if self.config is not None else load_config(self.profile)
 
     def _make_service(self) -> O2CloudService:
         if self.service_factory is not None:
             return self.service_factory()
-        return O2CloudService(self._effective_config(), SecretStore(self.profile))
+        cfg = self._effective_config()
+        store = build_secret_store(self.profile, cfg)
+        if not store.is_env_injected:
+            verify_session_scope(load_session(self.profile), expected_base_url=cfg.base_url)
+        return O2CloudService(cfg, store)
 
     def status_dict(self) -> dict[str, Any]:
         store = JobStore(self.profile)
@@ -252,19 +322,22 @@ class UserDaemon:
                 socket_override if socket_override is not None else daemon_socket_path(self.profile)
             )
             if len(str(sock_path).encode("utf-8")) > 96:
-                uid = os.getuid() if hasattr(os, "getuid") else 0
                 digest = hashlib.sha256(str(sock_path).encode("utf-8")).hexdigest()[:12]
-                sock_path = Path(tempfile.gettempdir()) / f"o2cloud-{uid}" / f"{digest}.sock"
-            sock_path.parent.mkdir(parents=True, exist_ok=True)
-            with contextlib.suppress(OSError):
-                sock_path.parent.chmod(0o700)
-            if sock_path.exists():
-                with contextlib.suppress(OSError):
-                    sock_path.unlink()
+                sock_path = _fallback_socket_dir() / f"{digest}.sock"
+            _ensure_private_dir(sock_path.parent)
+            _safe_unlink_socket(sock_path)
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(str(sock_path))
-            with contextlib.suppress(OSError):
+            try:
+                with _UMASK_LOCK:
+                    old_umask = os.umask(0o077)
+                    try:
+                        srv.bind(str(sock_path))
+                    finally:
+                        os.umask(old_umask)
                 os.chmod(sock_path, 0o600)
+            except Exception:
+                srv.close()
+                raise
             srv.listen(8)
             srv.settimeout(0.2)
             self._ipc_sock = srv
@@ -290,9 +363,9 @@ class UserDaemon:
             self._ipc_thread.join(timeout=2.0)
             self._ipc_thread = None
         for sock_path in {daemon_socket_path(self.profile), self._bound_socket}:
-            if sock_path is not None and sock_path.exists():
-                with contextlib.suppress(OSError):
-                    sock_path.unlink()
+            if sock_path is not None:
+                with contextlib.suppress(O2CloudError, OSError):
+                    _safe_unlink_socket(sock_path)
         self._bound_socket = None
         st_path = daemon_state_path(self.profile)
         if st_path.exists():
@@ -304,6 +377,7 @@ class UserDaemon:
 
     def _handle_ipc_connection(self, conn: socket.socket) -> None:
         with conn:
+            conn.settimeout(5.0)
             try:
                 raw = b""
                 while not raw.endswith(b"\n") and len(raw) < 65536:
@@ -317,7 +391,7 @@ class UserDaemon:
                 resp = self.handle_ipc_request(req)
                 conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
             except Exception as exc:
-                err = {"ok": False, "error": {"code": "server", "message": str(exc)}}
+                err = {"ok": False, "error": {"code": "server", "message": redact(str(exc))}}
                 with contextlib.suppress(OSError):
                     conn.sendall((json.dumps(err) + "\n").encode("utf-8"))
 
@@ -461,15 +535,16 @@ class UserDaemon:
             self._write_state_file()
             return out
         except AuthError as exc:
+            safe_msg = redact(exc.message)
             self.last_status = "needs_session"
-            self.last_error = exc.message
+            self.last_error = safe_msg
             j = store.create(
                 kind="sync",
                 local_root=pair.local_root,
                 remote_root=pair.remote_root,
                 state="needs_session",
             )
-            store.mark_needs_session(j.job_id, detail=exc.message)
+            store.mark_needs_session(j.job_id, detail=safe_msg)
             self._write_state_file()
             return {
                 "state": "needs_session",
@@ -492,6 +567,21 @@ def send_daemon_ipc(
     """Send one versioned JSON IPC request to a running Unix-socket user daemon."""
     if not hasattr(socket, "AF_UNIX"):  # pragma: no cover - Windows
         raise UsageError("Unix domain socket IPC is POSIX-only")
+    if hasattr(os, "getuid"):
+        try:
+            st = os.lstat(socket_path)
+        except OSError as exc:
+            raise O2CloudError(f"cannot inspect daemon socket {socket_path}: {exc}") from exc
+        if not stat.S_ISSOCK(st.st_mode):
+            raise O2CloudError(f"refusing to connect to non-socket IPC path: {socket_path}")
+        if st.st_uid != os.getuid():
+            raise O2CloudError(
+                f"refusing to send IPC token to socket not owned by current user: {socket_path}"
+            )
+        if (st.st_mode & 0o077) != 0:
+            raise O2CloudError(
+                f"refusing to connect to world/group-accessible socket: {socket_path}"
+            )
     req = {
         "protocol_version": IPC_PROTOCOL_VERSION,
         "token": token,
@@ -522,6 +612,40 @@ def read_daemon_state(profile: str = DEFAULT_PROFILE) -> dict[str, Any] | None:
         return None
 
 
+_WINDOWS_FORBIDDEN_EXE_CHARS = frozenset('"\r\n\x00&|%;<>^`')
+
+
+def _resolve_autostart_command(executable: str | None, *, windows: bool) -> list[str]:
+    """Validate or resolve an absolute executable command for OS autostart descriptors."""
+    if executable is not None:
+        exe = executable.strip()
+        if not exe:
+            raise UsageError("autostart executable must not be empty")
+        if any(ch in exe for ch in ("\r", "\n", "\x00", '"')):
+            raise UsageError("autostart executable contains forbidden control or quote characters")
+        if windows and any(ch in _WINDOWS_FORBIDDEN_EXE_CHARS for ch in exe):
+            raise UsageError("autostart executable contains forbidden Windows shell characters")
+        return [exe]
+    found = shutil.which("o2cloud")
+    if found:
+        resolved = str(Path(found).resolve())
+        if not any(ch in resolved for ch in ("\r", "\n", "\x00", '"')) and (
+            not windows or not any(ch in _WINDOWS_FORBIDDEN_EXE_CHARS for ch in resolved)
+        ):
+            return [resolved]
+    py = str(Path(sys.executable).resolve())
+    if any(ch in py for ch in ("\r", "\n", "\x00", '"')) or (
+        windows and any(ch in _WINDOWS_FORBIDDEN_EXE_CHARS for ch in py)
+    ):
+        raise UsageError("resolved Python executable contains unsafe characters for autostart")
+    return [py, "-m", "o2cloud"]
+
+
+def _systemd_quote(arg: str) -> str:
+    escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
 def generate_autostart_descriptor(
     profile: str = DEFAULT_PROFILE,
     *,
@@ -529,38 +653,35 @@ def generate_autostart_descriptor(
     executable: str | None = None,
 ) -> dict[str, Any]:
     """Generate the OS-native user autostart file content (explicit opt-in only)."""
+    norm_profile = normalize_profile(profile)
     plat = (platform_name or sys.platform).lower()
-    exe = executable or "o2cloud"
+    is_win = plat.startswith("win")
+    cmd_args = _resolve_autostart_command(executable, windows=is_win)
     if plat.startswith("darwin"):
-        label = f"es.o2cloud.daemon.{profile}"
-        content = (
-            '<?xml version="1.0" encoding="UTF-8"?>\n'
-            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-            '<plist version="1.0">\n<dict>\n'
-            f"  <key>Label</key><string>{label}</string>\n"
-            "  <key>ProgramArguments</key>\n  <array>\n"
-            f"    <string>{exe}</string><string>daemon</string><string>start</string>"
-            f"<string>--profile</string><string>{profile}</string>\n"
-            "  </array>\n"
-            "  <key>RunAtLoad</key><true/>\n"
-            "  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n"
-            "</dict>\n</plist>\n"
-        )
+        label = f"es.o2cloud.daemon.{norm_profile}"
+        plist_obj: dict[str, Any] = {
+            "Label": label,
+            "ProgramArguments": [*cmd_args, "daemon", "start", "--profile", norm_profile],
+            "RunAtLoad": True,
+            "KeepAlive": {"SuccessfulExit": False},
+        }
+        content = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=False).decode("utf-8")
         return {
             "platform": "macos",
             "filename": f"{label}.plist",
             "default_dir": str(Path.home() / "Library" / "LaunchAgents"),
             "content": content,
         }
-    if plat.startswith("win"):
+    if is_win:
+        exe_vbs = cmd_args[0].replace('"', '""')
+        tail_args = " ".join([*cmd_args[1:], "daemon", "start", "--profile", norm_profile])
         content = (
-            f'Set WshShell = CreateObject("WScript.Shell")\n'
-            f'WshShell.Run """{exe}"" daemon start --profile {profile}", 0, False\n'
+            'Set WshShell = CreateObject("WScript.Shell")\n'
+            f'WshShell.Run """{exe_vbs}"" {tail_args}", 0, False\n'
         )
         return {
             "platform": "windows",
-            "filename": f"o2cloud-daemon-{profile}.vbs",
+            "filename": f"o2cloud-daemon-{norm_profile}.vbs",
             "default_dir": str(
                 Path(os.environ.get("APPDATA", str(Path.home())))
                 / "Microsoft"
@@ -571,12 +692,21 @@ def generate_autostart_descriptor(
             ),
             "content": content,
         }
+    exec_tokens = [
+        _systemd_quote(cmd_args[0]),
+        *cmd_args[1:],
+        "daemon",
+        "start",
+        "--profile",
+        norm_profile,
+    ]
+    exec_start = " ".join(exec_tokens)
     content = (
         "[Unit]\n"
-        f"Description=o2cloud user sync daemon (profile: {profile})\n"
+        f"Description=o2cloud user sync daemon (profile: {norm_profile})\n"
         "After=network-online.target\n\n"
         "[Service]\n"
-        f"ExecStart={exe} daemon start --profile {profile}\n"
+        f"ExecStart={exec_start}\n"
         "Restart=on-failure\n"
         "RestartSec=5\n\n"
         "[Install]\n"
@@ -584,7 +714,7 @@ def generate_autostart_descriptor(
     )
     return {
         "platform": "linux",
-        "filename": f"o2cloud-daemon-{profile}.service",
+        "filename": f"o2cloud-daemon-{norm_profile}.service",
         "default_dir": str(Path.home() / ".config" / "systemd" / "user"),
         "content": content,
     }
@@ -599,13 +729,24 @@ def set_autostart_enabled(
     executable: str | None = None,
 ) -> dict[str, Any]:
     """Install or remove the user-level autostart descriptor cleanly."""
+    norm_profile = normalize_profile(profile)
     desc = generate_autostart_descriptor(
-        profile, platform_name=platform_name, executable=executable
+        norm_profile, platform_name=platform_name, executable=executable
     )
     base_dir = target_dir if target_dir is not None else Path(str(desc["default_dir"]))
-    target = base_dir / str(desc["filename"])
+    filename = str(desc["filename"])
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise UsageError(f"invalid autostart descriptor filename: {filename!r}")
+    target = base_dir / filename
     if enabled:
         base_dir.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise UsageError(f"refusing to operate on symlink autostart target: {target}")
+    resolved_base = base_dir.resolve()
+    resolved_target = target.resolve()
+    if resolved_target.parent != resolved_base:
+        raise UsageError(f"autostart target escapes destination directory: {target}")
+    if enabled:
         target.write_text(str(desc["content"]), encoding="utf-8")
         with contextlib.suppress(OSError):
             target.chmod(0o600)

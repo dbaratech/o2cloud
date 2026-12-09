@@ -44,7 +44,7 @@ def trash_ls(
                 item_type=item_type,
                 limit=limit if limit is not None else 100,
                 cursor=cursor,
-            ).to_dict(item_serializer=lambda t: t.model_dump(mode="json")),
+            ).to_dict(item_serializer=lambda t: t.to_public_dict()),
         )
         return
 
@@ -57,7 +57,7 @@ def trash_ls(
         entries = svc.trash.list()
         if item_type is not None:
             entries = [t for t in entries if t.mediatype == item_type]
-        return [t.model_dump(mode="json") for t in entries]
+        return [t.to_public_dict() for t in entries]
 
     run(state, "trash", _op)
 

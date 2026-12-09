@@ -48,9 +48,18 @@ class O2CloudError(Exception):
     exit_code: int = EXIT_USAGE
 
     def __init__(self, message: str, *, detail: dict[str, Any] | None = None) -> None:
-        super().__init__(message)
-        self.message = message
+        from .logging import redact
+
+        safe_message = redact(message)
+        super().__init__(safe_message)
+        self.message = safe_message
         self.detail: dict[str, Any] = detail or {}
+
+    @property
+    def redacted_message(self) -> str:
+        from .logging import redact
+
+        return redact(self.message)
 
     def to_error_dict(self) -> dict[str, Any]:
         """Render this error as the ``error`` object of the JSON envelope.
@@ -67,14 +76,47 @@ class O2CloudError(Exception):
         return payload
 
 
+_SENSITIVE_DETAIL_KEYS = frozenset(
+    {
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "cookie",
+        "set-cookie",
+        "set_cookie",
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "authorization",
+        "validationkey",
+        "api_key",
+        "api-key",
+        "apikey",
+        "jsessionid",
+        "x-o2cloud-token",
+        "x_o2cloud_token",
+        "ipc_token",
+        "k",
+    }
+)
+
+
 def _redact_detail(value: Any) -> Any:
-    """Recursively redact secret-bearing strings in an error ``detail`` value."""
-    from .logging import redact
+    """Recursively redact secret-bearing strings and sensitive keys in an error ``detail`` value."""
+    from .logging import _REDACTION, redact
 
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {k: _redact_detail(v) for k, v in value.items()}
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and k.strip().lower() in _SENSITIVE_DETAIL_KEYS and v is not None:
+                out[k] = _REDACTION
+            else:
+                out[k] = _redact_detail(v)
+        return out
     if isinstance(value, (list, tuple)):
         return [_redact_detail(v) for v in value]
     return value

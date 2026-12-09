@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Security Audit Remediation (`SEC-01` – `SEC-22`):**
+  - **Local Web Console & API hardening (`SEC-01`, `SEC-02`, `SEC-11`, `SEC-14`, `SEC-17`, `SEC-22`):**
+    removed all dynamic `innerHTML` and inline `onclick=` handlers in `web_ui.py` (DOM built via
+    `createElement`/`textContent`/`addEventListener`); safely escaped `BOOT` JSON against
+    `</script>` and line-separator breakouts; enforced per-response CSP nonces without
+    `'unsafe-inline'` plus `form-action 'self'`, `base-uri 'none'`, `frame-ancestors 'none'`,
+    `object-src 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+    `Cross-Origin-Resource-Policy: same-origin`, and `Permissions-Policy`; added strict `Host`
+    validation (anti-DNS-rebinding), exact `Origin` scheme+host+port and `Sec-Fetch-Site` checks,
+    CRLF header sanitization, safe integer query parsing (HTTP 400), socket timeouts + thread cap,
+    and required `verify=true` on `POST /api/v1/session/import` (403 in `--read-only`).
+  - **WebDAV hardening & TLS (`SEC-02`, `SEC-08`, `SEC-10`, `SEC-11`, `SEC-16`, `SEC-21`):**
+    added strict `Host` validation, `X-Content-Type-Options: nosniff` +
+    `Content-Security-Policy: default-src 'none'; sandbox` on `GET`, non-loopback guard inside
+    `create_webdav_server()`, pre-body-read `_check_host()`/`_check_auth()` and size caps (64 KiB
+    non-PUT → 413, max 64 `<D:prop>` elements, DTD/ENTITY rejection), bounded LRU `_dir_cache`
+    (512 entries), CRLF header sanitization, Windows/NTFS filename validation on `PUT`, rejection
+    of absolute `Destination` without `Host`, and `--tls-cert`/`--tls-key` (TLS ≥ 1.2) plus
+    mandatory TLS or explicit `--allow-insecure-http` when `--allow-remote` is enabled.
+  - **Origin/account isolation & profile/config/autostart hardening (`SEC-03`, `SEC-04`, `SEC-12`,
+    `SEC-14`, `SEC-16`, `SEC-19`, `SEC-20`):**
+    wired origin+account-scoped `SecretStore`, `MetadataIndex`, `verify_session_scope()`, and
+    `SyncEngine` manifest `account_id`/`base_url` verification across all CLI/SDK/MCP/Web/Daemon/
+    Desktop entrypoints; blocked silent cross-origin legacy keyring fallback and cleared both
+    scoped and legacy secrets on `logout`; enforced `normalize_profile()` eagerly in
+    `resolve_state()`, `state_dir()`, and all offline commands/constructors; escaped control
+    characters in `_toml_scalar()`; generated macOS plists via `plistlib.dumps()`, safely quoted
+    systemd units, validated autostart executables and symlink confinement; enforced atomic
+    `0700`/`0600` permissions via `_fs_private.py` for config, `session.json`, `index.db`, sync
+    manifests/journals/trash; verified browser `login --verify` in memory before persisting; added
+    `stderr` warnings for secrets passed via `argv`; used `hmac.compare_digest` on OIDC `state`,
+    case-insensitive cookie domain matching, and allow-listed `to_public_dict()` DTOs on `Account`,
+    `Plan`, `ShareLink`, `TrashItem`, and `Label`; documented local-only `logout` in `SECURITY.md`.
+  - **HTTP client SSRF/TLS, secret redaction & terminal safety (`SEC-05`, `SEC-07`, `SEC-15`):**
+    required `https://` in configured URLs and `browser_login()`, marked session cookies
+    `secure=True`, blocked private/loopback/link-local/off-origin download URLs and replaced
+    unbounded `follow_redirects=True` with controlled redirects (max 3 hops, no HTTP downgrade, no
+    cross-host `Cookie` forwarding); upgraded `logging.redact()`, `RedactingFilter`,
+    `_redact_detail()`, `O2CloudError`, `BatchItem`, and human error output to scrub JSON/quoted
+    secrets, `Authorization: Basic/Bearer/OAuth`, full `Cookie`/`Set-Cookie` headers, signed `k=`
+    query params, and formatted exception tracebacks; sanitized ANSI/OSC/BiDi control sequences
+    and Rich markup in `output.py` and `tui.py`.
+  - **Daemon IPC, MCP least privilege, path/symlink/ReDoS & CI supply chain (`SEC-06`, `SEC-08`,
+    `SEC-09`, `SEC-10`, `SEC-13`, `SEC-14`, `SEC-17`, `SEC-18`):**
+    hardened POSIX Unix socket creation/IPC (`XDG_RUNTIME_DIR`, `lstat()` fail-closed `0700` dir
+    checks, `S_ISSOCK` unlink guard, `umask(0o077)` bind window, client socket ownership/mode
+    verification); added independent MCP flags `--allow-share`, `--allow-signed-urls`,
+    `--allow-local-read`, `--allow-local-write`, disabled local disk MCP tools unless
+    `--allow-local-root` is set, required `confirm: true` on `o2cloud_rm(permanent=True)`,
+    bounded streaming `read_text` via HTTP `Range` and 1 MiB `serve_stdio()` line limit, rejected
+    non-nullable `null` tool args; enforced `classify_local_entry()` symlink rejection across
+    `verify()`, `_download_dir()`, `SyncEngine._apply()`, `open_folder_command()` (with `--`),
+    and `O_NOFOLLOW`/`mkstemp` in resumable `.part` downloads; collapsed leading `//` in
+    `normalize_remote()`; replaced backtracking glob regex in `sync.py` with linear $O(N \cdot M)$
+    matcher + bounds; capped pagination cursor offsets and hardened `JobStore._events_path()`;
+    enabled Ruff Bandit (`"S"`) rules, 40-char SHA action pinning, `uv sync --frozen`,
+    `ubuntu-24.04`, `pip-audit` CI job, and `actions/attest-build-provenance` in `publish.yml`.
+  - Added dedicated 31-test security regression suite (`tests/test_security_audit.py`).
+
 ### Added
 
 - **Product Audit Roadmap (`P0-01` – `P2-03`):**

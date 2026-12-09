@@ -97,25 +97,40 @@ zero-dependency JSON-RPC 2.0 `stdio` MCP server that talks directly to `O2CloudS
 }
 ```
 
-- **Read-only by default:** only inspection tools (`whoami`, `account`, `quota`, `ls`, `tree`,
-  `stat`, `du`, `search`, `dedupe`, `index_status`, `sync_status`, `sync_plan`, `read_text`,
-  `jobs_list`, `jobs_show`, `labels`, `url`, `verify`, `share_list`, `trash_ls`, `doctor`) and
-  resources (`o2cloud://quota`, `o2cloud://root`, `o2cloud://labels`) are exposed.
-- **Strict validation & local confinement:** arguments are validated against each tool's
-  `inputSchema` before touching disk or SAPI. Pass `--allow-local-root <dir>` (repeatable) to
-  confine all local filesystem access (`upload`, `download`, `verify`, `sync_*`).
+- **Read-only remote inspection by default:** with no extra flags, only remote inspection tools
+  (`whoami`, `account`, `quota`, `ls`, `tree`, `stat`, `du`, `search`, `dedupe`, `index_status`,
+  `read_text`, `labels`, `share_list`, `trash_ls`, `doctor`, `jobs_list`, `jobs_show`) and
+  resources (`o2cloud://quota`, `o2cloud://root`, `o2cloud://labels`) are exposed. Local filesystem
+  tools, signed URLs, public share creation, writes, and deletes are all **disabled by default**.
+- **Opt-in local filesystem access & confinement:** local disk tools (`o2cloud_verify`,
+  `o2cloud_sync_status`, `o2cloud_sync_plan`, `o2cloud_upload`, `o2cloud_download`) are only
+  enabled when at least one `--allow-local-root <dir>` (repeatable) is passed. Passing
+  `--allow-local-root` enables `--allow-local-read` by default (`verify`, `sync_status`,
+  `sync_plan`, and `upload` when combined with `--allow-write`); local writes (`download`) also
+  require `--allow-write` and `--allow-local-write` (enabled by default when both `--allow-write`
+  and `--allow-local-root` are set). Use `--no-allow-local-read` / `--no-allow-local-write` to
+  narrow access further. Symlinks inside allowed roots are rejected.
+- **Independent capability opt-ins:**
+  - `--allow-write` unlocks `mkdir`, `index_refresh`, `mv`, `cp`, `trash_restore` (plus `upload` /
+    `download` when `--allow-local-root` is also provided). It does **not** unlock public sharing.
+  - `--allow-share` independently unlocks `o2cloud_share_create`.
+  - `--allow-signed-urls` independently unlocks `o2cloud_url`.
+  - `--allow-delete` unlocks `rm`, `share_revoke`, and `trash_empty`. Both `o2cloud_trash_empty`
+    and `o2cloud_rm(permanent=True)` still require explicit `confirm: true`.
+- **Strict validation, bounded streaming & framing limits:** arguments are validated against each
+  tool's `inputSchema` before touching disk or SAPI, rejecting `null` values for non-nullable
+  properties (`UsageError`). `o2cloud_read_text` streams bounded bytes via HTTP `Range` (max 1 MiB)
+  without loading entire files into RAM, and `serve_stdio()` enforces a 1 MiB max line limit.
 - **Batch & verify error propagation:** partial batch failures/conflicts and failed `o2cloud_verify`
   checks set `isError: true` while preserving full per-item JSON in `content` and
   `structuredContent` (MCP 2025-03-26).
-- **Allow-listed public DTOs:** `ls`, `tree`, `stat`, `search`, and `o2cloud://root` strip signed
-  download `url`s; call `o2cloud_url` explicitly when a signed URL is needed.
-- **Opt-in mutations:** pass `--allow-write` to unlock `mkdir`, `index_refresh`, `upload`,
-  `download`, `mv`, `cp`, `share_create`, and `trash_restore`; pass `--allow-delete` to unlock
-  `rm`, `share_revoke`, and `trash_empty` (which still requires `confirm: true`).
+- **Allow-listed public DTOs:** `to_public_dict()` strips signed download `url`s and unmodeled
+  provider fields across `MediaItem`, `Account`, `Plan`, `ShareLink`, `TrashItem`, and `Label`;
+  enable `--allow-signed-urls` and call `o2cloud_url` explicitly only when a signed URL is needed.
 - **Offline cache & pagination:** pass `"cache": true` and optional `"limit"` / `"cursor"` to
   `o2cloud_ls` or `o2cloud_search` (and `"cache": true` to `du`/`dedupe`) to query SQLite offline.
-- **Inspect active tools:** `o2cloud mcp --list-tools --json` prints the exact schema and MCP
-  annotations enabled for the selected flags.
+- **Inspect active tools:** `o2cloud mcp --list-tools --json` prints the exact schema, active
+  capability booleans, and MCP annotations enabled for the selected flags.
 - **Clean UTF-8 stdio stream:** stdout carries only newline-delimited UTF-8 JSON-RPC 2.0 messages;
   all logs go to stderr with secret redaction active.
 
@@ -138,7 +153,10 @@ zero-dependency JSON-RPC 2.0 `stdio` MCP server that talks directly to `O2CloudS
   `jobs list|show|pause|cancel|retry|resolve|restore-dry-run`
 - **Index, TUI, WebDAV, Web, Daemon & MCP:** `index refresh|status|clear|search|du|dedupe|export` ·
   `tui [remote] [--cache] [--read-only] [--snapshot] [--plain] [--width N]` ·
-  `serve webdav` · `serve web` (`/api/v1/openapi.json`) · `daemon start|status|pause|resume|stop|autostart` · `desktop --status` · `mcp`
+  `serve webdav [--read-only] [--auth-user U] [--tls-cert C --tls-key K] [--allow-remote [--allow-insecure-http]] [--max-body-size …] [--bwlimit …]` *(set `O2CLOUD_WEBDAV_PASSWORD`)* ·
+  `serve web` (`/api/v1/openapi.json`, loopback-only, nonce CSP, `POST /api/v1/session/import` requires `verify=true`) ·
+  `daemon start|status|pause|resume|stop|autostart` · `desktop --status` ·
+  `mcp [--allow-write] [--allow-delete] [--allow-share] [--allow-signed-urls] [--allow-local-root DIR] [--allow-local-read|--no-allow-local-read] [--allow-local-write|--no-allow-local-write] [--list-tools]`
 - **Share, trash & config:** `share create <remote…> [-d <desc>] [--expires …] | list [-t media|folder] | revoke <id>` ·
   `trash ls [-t …] [--limit N] [--cursor C] | restore <id…> [-t …] | empty --yes` ·
   `config get [key] | set <key> <val> | unset <key> | profiles`
@@ -168,8 +186,17 @@ strictly reserved for `AuthError`.
   speed on huge folders where you only need ids, pass **`--no-detail`** (files then list by `id`).
 - **Pre-flight health check:** run `o2cloud doctor --json` before long unattended pipelines to verify
   that both `JSESSIONID` and `validationKey` are present and the session is still active.
-- **Avoid shell-history leaks:** prefer `O2CLOUD_COOKIE` / `O2CLOUD_TOKEN` env vars, or pipe into
-  `o2cloud login --import-cookie - --verify` (validated before persisting).
+- **Avoid `argv` & shell-history leaks:** prefer `O2CLOUD_COOKIE`, `O2CLOUD_TOKEN`, and
+  `O2CLOUD_WEBDAV_PASSWORD` env vars, or pipe into `o2cloud login --import-cookie - --verify`
+  (validated in memory before persisting). Passing literal secrets via `argv`
+  (`--import-cookie <value>`, `--auth-password`) emits a `stderr` warning.
+- **Origin/account isolation & local-only `logout`:** credentials, `session.json`, `index.db`, and
+  sync manifests are isolated by `(profile, base_url, account_id)` with no silent cross-origin
+  fallback. `o2cloud logout` clears local secrets and `session.json` only — it does not revoke the
+  remote `JSESSIONID` on O2's server (see `SECURITY.md`).
+- **HTTPS & SSRF guardrails:** configured URLs must use `https://`, session cookies are marked
+  `secure=True`, direct download URLs reject private/loopback/link-local/off-origin hosts, and
+  redirects are capped at 3 hops without HTTP downgrade or cross-host `Cookie` forwarding.
 - **Safe previews:** use `--dry-run` / `--save-plan` on `sync`, `--dry-run` on `upload`/`download`,
   and `o2cloud verify --verify-content` when byte-level proof is needed.
 - **Upload validation:** after `upload`, inspect `validation_state` (`validated`,

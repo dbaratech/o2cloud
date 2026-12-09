@@ -79,13 +79,22 @@ select = [
     "UP",  # pyupgrade
     "C4",  # comprehensions
     "SIM", # simplify
+    "S",   # flake8-bandit security checks
 ]
 ignore = [
     "B008",  # function call in default arg — required by Typer's Option/Argument idiom
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101"]
+"tests/*" = [
+    "S101", # pytest assertions
+    "S104", # tests exercising 0.0.0.0 bind refusal
+    "S105", # synthetic dummy tokens in test fixtures
+    "S106", # synthetic dummy passwords in test fixtures
+    "S108", # synthetic temp paths in tests
+    "S314", # parsing locally generated WebDAV XML in tests
+    "S603", # subprocess invocations in CLI/PTY test harnesses
+]
 
 # ---------------------------------------------------------------------------
 # mypy — static typing

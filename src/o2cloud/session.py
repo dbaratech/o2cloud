@@ -12,7 +12,6 @@ another account's session.
 
 from __future__ import annotations
 
-import contextlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +19,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ._fs_private import atomic_write_private_text
 from .config import DEFAULT_PROFILE, state_dir
 from .errors import AuthError
 
@@ -71,14 +71,7 @@ def load_session(profile: str = DEFAULT_PROFILE) -> SessionMetadata | None:
 def save_session(meta: SessionMetadata) -> Path:
     """Persist non-secret session metadata with user-only permissions; returns the path written."""
     path = session_file(meta.profile)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        path.parent.chmod(0o700)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(meta.model_dump_json(indent=2), encoding="utf-8")
-    with contextlib.suppress(OSError):
-        tmp.chmod(0o600)
-    tmp.replace(path)
+    atomic_write_private_text(path, meta.model_dump_json(indent=2))
     return path
 
 

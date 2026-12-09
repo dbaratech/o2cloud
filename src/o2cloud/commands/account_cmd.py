@@ -23,8 +23,8 @@ def account(
     def _op(svc: O2CloudService) -> dict[str, object]:
         acct = svc.account()
         return {
-            "account": acct.model_dump(mode="json", by_alias=True),
-            "plans": [p.model_dump(mode="json") for p in _safe_plan(svc)],
+            "account": acct.to_public_dict(),
+            "plans": [p.to_public_dict() for p in _safe_plan(svc)],
         }
 
     run(state, "account", _op)

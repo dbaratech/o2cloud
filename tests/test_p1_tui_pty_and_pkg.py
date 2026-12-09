@@ -307,7 +307,7 @@ def test_replace_tree_preserves_selection_by_item_id_and_cli_plain_cache(tmp_pat
     # CLI --cache --plain renders accessible linear output with cache coverage status.
     class _StubSvc:
         class config:
-            base_url = "https://cloud.o2online.es/sapi"
+            base_url = "https://cloud.o2online.es"
 
         def tree_with_status(
             self, remote: str = "/", *, detail: bool = True

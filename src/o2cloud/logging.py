@@ -13,52 +13,106 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import traceback
 
 LOGGER_NAME = "o2cloud"
 _REDACTION = "***REDACTED***"
 
-# Case-insensitive patterns matching "<sensitive-key><sep><value>". The value run
-# stops at whitespace, comma, or a quote so surrounding text is preserved.
-_SECRET_KEY_RE = re.compile(
-    r"(?i)\b(authorization|cookie|set-cookie|token|access_token|refresh_token|"
-    r"id_token|password|passwd|pwd|secret|validationkey|api[_-]?key|jsessionid)\b"
-    r"(\s*[:=]\s*|\s+)"
-    r"(?:bearer\s+)?"
-    r"([^\s,;\"']+)"
+_SENSITIVE_KEY_NAMES = (
+    r"authorization|cookie|set-cookie|token|access_token|refresh_token|"
+    r"id_token|password|passwd|pwd|secret|validationkey|api[_-]?key|"
+    r"jsessionid|x-o2cloud-token|ipc_token"
 )
 
-# Bearer tokens that appear without an explicit key.
-_BEARER_RE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._\-]+)")
+# 1. Double-quoted value for a sensitive key (JSON, TOML, Python, CLI args).
+_QUOTED_DQ_RE = re.compile(
+    rf'(?i)(["\']?)\b({_SENSITIVE_KEY_NAMES})\b\1(\s*[:=]\s*)"((?:\\.|[^"\\])*)"'
+)
+
+# 2. Single-quoted value for a sensitive key (Python dict repr, shell-quoted).
+_QUOTED_SQ_RE = re.compile(
+    rf"(?i)([\"']?)\b({_SENSITIVE_KEY_NAMES})\b\1(\s*[:=]\s*)'((?:\\.|[^'\\])*)'"
+)
+
+# 3. Full HTTP Cookie / Set-Cookie header lines (unquoted, up to CRLF/LF).
+_COOKIE_HEADER_RE = re.compile(r"(?im)(?<![\"'])\b(set-cookie|cookie)(:\s*)([^\r\n\"']+)")
+
+# 4. Full HTTP Authorization header lines (Basic / Bearer / OAuth / Digest).
+_AUTH_HEADER_RE = re.compile(
+    r"(?im)(?<![\"'])\b(authorization)(\s*[:=]\s*)(?:(basic|bearer|oauth|digest)\s+)?([^\r\n\"']+)"
+)
+
+# 5. Unquoted sensitive key=value or key:value pairs.
+_SECRET_KEY_RE = re.compile(
+    rf"(?i)\b({_SENSITIVE_KEY_NAMES})\b(\s*[:=]\s*)"
+    r"(?:(bearer|basic|oauth|digest)\s+)?"
+    r"([^\s,;\"'&<>)}\]]+)"
+)
+
+# 6. Signed download query parameter k=<signature> (URL query or standalone k=...).
+_SIGNED_K_RE = re.compile(
+    r"(?i)([?&]|(?<![A-Za-z0-9_]))(k=)(?:([\"'])([^\"'\r\n]+)\3|([^\s&\"'<>)}\],;]+))"
+)
+
+# 7. Bare Bearer / OAuth tokens that appear without an explicit key.
+_BEARER_RE = re.compile(r"(?i)\b(bearer|oauth)\s+([A-Za-z0-9._\-+/=]+)")
 
 
 def redact(text: str) -> str:
     """Return *text* with any recognised secret values replaced by a placeholder."""
-
-    def _key_sub(match: re.Match[str]) -> str:
-        key, sep, _value = match.group(1), match.group(2), match.group(3)
-        return f"{key}{sep}{_REDACTION}"
-
-    scrubbed = _SECRET_KEY_RE.sub(_key_sub, text)
-    scrubbed = _BEARER_RE.sub(f"Bearer {_REDACTION}", scrubbed)
+    scrubbed = _QUOTED_DQ_RE.sub(
+        lambda m: f'{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}"{_REDACTION}"', text
+    )
+    scrubbed = _QUOTED_SQ_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}'{_REDACTION}'", scrubbed
+    )
+    scrubbed = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTION}", scrubbed)
+    scrubbed = _AUTH_HEADER_RE.sub(
+        lambda m: (
+            f"{m.group(1)}{m.group(2)}{m.group(3)} {_REDACTION}"
+            if m.group(3)
+            else f"{m.group(1)}{m.group(2)}{_REDACTION}"
+        ),
+        scrubbed,
+    )
+    scrubbed = _SECRET_KEY_RE.sub(
+        lambda m: (
+            f"{m.group(1)}{m.group(2)}{m.group(3)} {_REDACTION}"
+            if m.group(3)
+            else f"{m.group(1)}{m.group(2)}{_REDACTION}"
+        ),
+        scrubbed,
+    )
+    scrubbed = _SIGNED_K_RE.sub(
+        lambda m: (
+            f"{m.group(1)}{m.group(2)}{m.group(3)}{_REDACTION}{m.group(3)}"
+            if m.group(3)
+            else f"{m.group(1)}{m.group(2)}{_REDACTION}"
+        ),
+        scrubbed,
+    )
+    scrubbed = _BEARER_RE.sub(lambda m: f"{m.group(1)} {_REDACTION}", scrubbed)
     return scrubbed
 
 
 class RedactingFilter(logging.Filter):
-    """Logging filter that redacts secrets from the message and its args."""
+    """Logging filter that redacts secrets from messages, args, and tracebacks."""
 
     def filter(self, record: logging.LogRecord) -> bool:  # noqa: A003 - Filter API
-        if isinstance(record.msg, str):
-            record.msg = redact(record.msg)
-        if record.args:
-            if isinstance(record.args, dict):
-                record.args = {k: self._scrub(v) for k, v in record.args.items()}
-            else:
-                record.args = tuple(self._scrub(a) for a in record.args)
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        record.msg = redact(rendered)
+        record.args = None
+        if record.exc_info:
+            exc_type, exc_val, exc_tb = record.exc_info
+            if exc_type is not None:
+                formatted = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+                record.exc_text = redact(formatted.rstrip("\n"))
+        elif record.exc_text:
+            record.exc_text = redact(record.exc_text)
         return True
-
-    @staticmethod
-    def _scrub(value: object) -> object:
-        return redact(value) if isinstance(value, str) else value
 
 
 def setup_logging(*, verbose: bool = False, quiet: bool = False) -> logging.Logger:

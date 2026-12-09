@@ -47,7 +47,7 @@ class AuthToken(BaseModel):
 
     model_config = _Provisional
 
-    token_type: str = "validationKey"
+    token_type: str = "validationKey"  # noqa: S105 - credential kind label, not a secret
     expires_at: datetime | None = None
     account_id: str | None = None
 
@@ -110,6 +110,18 @@ class Account(BaseModel):
     msisdn: str | None = None
     active: bool | None = None
 
+    def to_public_dict(self) -> dict[str, Any]:
+        """Allow-listed public DTO excluding arbitrary ``extra="allow"`` SAPI fields."""
+        return {
+            "userid": self.account_id,
+            "username": self.username,
+            "email": self.email,
+            "firstname": self.firstname,
+            "lastname": self.lastname,
+            "msisdn": self.msisdn,
+            "active": self.active,
+        }
+
 
 class Plan(BaseModel):
     """A subscription plan (``subscription/plan?action=get`` → ``data.plans[]``)."""
@@ -122,6 +134,17 @@ class Plan(BaseModel):
     period: str | None = None
     quota: int | str | None = None  # human string ("10T") or byte count, per plan
     nolimit: bool = False
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Allow-listed public DTO excluding unexpected ``extra="allow"`` SAPI fields."""
+        return {
+            "name": self.name,
+            "price": self.price,
+            "currency": self.currency,
+            "period": self.period,
+            "quota": self.quota,
+            "nolimit": self.nolimit,
+        }
 
 
 class PlanList(BaseModel):
@@ -278,6 +301,23 @@ class ShareLink(_IdCoercingModel):
     expiry_error: str | None = None
     scope: Literal["single_file", "multi_item_set", "folder"] | None = None
 
+    def to_public_dict(self) -> dict[str, Any]:
+        """Allow-listed public DTO excluding unexpected ``extra="allow"`` SAPI fields."""
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "name": self.name,
+            "item_id": self.item_id,
+            "item_ids": list(self.item_ids),
+            "folder_id": self.folder_id,
+            "url": self.url,
+            "expires_at": self.expires_at.isoformat() if self.expires_at is not None else None,
+            "expiry_confirmed": self.expiry_confirmed,
+            "expiry_status": self.expiry_status,
+            "expiry_error": self.expiry_error,
+            "scope": self.scope,
+        }
+
 
 class TrashItem(_IdCoercingModel):
     """A soft-deleted (trashed) media item or folder from ``/media/trash?action=get``."""
@@ -289,6 +329,17 @@ class TrashItem(_IdCoercingModel):
     original_path: str | None = None
     deleted_at: datetime | None = None
 
+    def to_public_dict(self) -> dict[str, Any]:
+        """Allow-listed public DTO excluding unexpected ``extra="allow"`` SAPI fields."""
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "name": self.name,
+            "mediatype": self.mediatype,
+            "original_path": self.original_path,
+            "deleted_at": self.deleted_at.isoformat() if self.deleted_at is not None else None,
+        }
+
 
 class Label(_IdCoercingModel):
     """An album / label returned by ``POST /sapi/label?action=get``."""
@@ -299,6 +350,17 @@ class Label(_IdCoercingModel):
     count: int | None = None
     shared: bool | None = None
     date: int | None = None
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Allow-listed public DTO excluding unexpected ``extra="allow"`` SAPI fields."""
+        return {
+            "id": self.id,
+            "name": self.name,
+            "type": self.type,
+            "count": self.count,
+            "shared": self.shared,
+            "date": self.date,
+        }
 
 
 class DiskUsage(BaseModel):

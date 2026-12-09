@@ -21,18 +21,21 @@ carrying the raw SAPI code in ``detail``).
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
+import ipaddress
 import json
+import os
 import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import IO, Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from tenacity import (
@@ -44,7 +47,7 @@ from tenacity import (
     wait_exponential,
 )
 
-from ..config import AppConfig
+from ..config import AppConfig, validate_https_url
 from ..errors import (
     AuthError,
     NetworkError,
@@ -53,8 +56,9 @@ from ..errors import (
     QuotaError,
     RateLimitedError,
     ServerError,
+    UsageError,
 )
-from ..logging import get_logger
+from ..logging import get_logger, redact
 from ..progress import ProgressCallback
 from ..secrets import SecretStore
 
@@ -71,8 +75,35 @@ UPLOAD_PART_METADATA = "data"
 # and the web portal uploader (`acceptasynchronous=true` for large files).
 MAX_UPLOAD_SIZE_BYTES = 4096 * 1024 * 1024  # 4 GiB
 ASYNC_UPLOAD_THRESHOLD_BYTES = 50 * 1024 * 1024  # 50 MiB
+MAX_DOWNLOAD_REDIRECTS = 3
 
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"^bytes\s+(?:\d+-\d+|\*)/(\d+)$", flags=re.IGNORECASE)
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _is_disallowed_ip_or_local_host(hostname: str) -> bool:
+    """Return True if *hostname* is localhost/local or a private/loopback/link-local/reserved IP."""
+    h = hostname.strip().lower().rstrip(".")
+    if (
+        not h
+        or h == "localhost"
+        or h.endswith(".localhost")
+        or h.endswith(".local")
+        or h.endswith(".internal")
+    ):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
 
 
 class BandwidthLimiter:
@@ -205,9 +236,43 @@ def _read_part_meta(meta_path: Path) -> dict[str, Any] | None:
 
 
 def _write_part_meta(meta_path: Path, payload: dict[str, Any]) -> None:
-    tmp = meta_path.with_suffix(meta_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(meta_path)
+    if meta_path.is_symlink():
+        raise UsageError(f"refusing to write download metadata through symlink: {meta_path}")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(meta_path.parent),
+        prefix=f".{meta_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(json.dumps(payload, indent=2).encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        with contextlib.suppress(OSError):
+            tmp_path.chmod(0o600)
+        os.replace(tmp_path, meta_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _open_part_nofollow(part_path: Path, mode: str) -> IO[bytes]:
+    """Open *part_path* for resumable writing without following symlinks."""
+    if part_path.is_symlink():
+        raise UsageError(f"refusing to write resumable part through symlink: {part_path}")
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == "ab" else os.O_TRUNC)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(part_path), flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UsageError(
+                f"refusing to write resumable part through symlink: {part_path}"
+            ) from exc
+        raise
+    return os.fdopen(fd, mode)
 
 
 def _parse_content_range_total(headers: httpx.Headers) -> int | None:
@@ -303,13 +368,19 @@ class SapiClient:
         transport: httpx.BaseTransport | None = None,
         upload_transport: httpx.BaseTransport | None = None,
         bwlimit_bytes_per_sec: int | None = None,
+        allowed_download_hosts: Sequence[str] | None = None,
         _clock: Callable[[], float] = time.monotonic,
         _sleep: Callable[[float], None] | None = None,
     ) -> None:
+        validate_https_url(config.base_url, field_name="base_url")
+        validate_https_url(config.upload_base_url, field_name="upload_base_url")
         self.config = config
         self.secrets = secret_store
         self._sapi_base = config.base_url.rstrip("/") + "/sapi"
         self._upload_url = config.upload_base_url.rstrip("/") + "/sapi/upload"
+        self._extra_download_hosts: frozenset[str] = frozenset(
+            h.strip().lower().rstrip(".") for h in (allowed_download_hosts or ()) if h.strip()
+        )
         self._clock = _clock
         self._sleep_fn = _sleep if _sleep is not None else _default_sleep
         self._limiter = _RateLimiter(
@@ -404,15 +475,23 @@ class SapiClient:
         return urlsplit(base).hostname
 
     def _apply_session_cookies(self, client: httpx.Client, *, host: str | None = None) -> None:
-        """Set stored session cookies scoped to the explicit SAPI host (P0-05)."""
+        """Set stored session cookies scoped to the explicit SAPI host with Secure=True (P0-05)."""
         cookies = self._session_cookies()
         domain = host or self._host_for_client(client)
+        base_url = (
+            self.config.upload_base_url if client is self._upload_client else self.config.base_url
+        )
+        is_secure = urlsplit(base_url).scheme.lower() == "https"
         with self._cookie_lock:
             for name, value in cookies.items():
                 if domain:
                     client.cookies.set(name, value, domain=domain)
                 else:
                     client.cookies.set(name, value)
+            if is_secure:
+                for ck in client.cookies.jar:
+                    if ck.name in cookies and (not domain or ck.domain == domain):
+                        ck.secure = True
 
     # --- envelope handling ------------------------------------------------
     @staticmethod
@@ -518,7 +597,7 @@ class SapiClient:
                 )
             except httpx.TransportError as exc:
                 raise NetworkError(
-                    f"transport error talking to SAPI: {exc}",
+                    f"transport error talking to SAPI: {redact(str(exc))}",
                     detail={"path": path},
                 ) from exc
             return self._parse_envelope(response)
@@ -631,7 +710,7 @@ class SapiClient:
                 )
         except httpx.TransportError as exc:
             raise NetworkError(
-                f"transport error during upload: {exc}", detail={"name": name}
+                f"transport error during upload: {redact(str(exc))}", detail={"name": name}
             ) from exc
         return self._parse_envelope(response)
 
@@ -642,13 +721,114 @@ class SapiClient:
         return str(httpx.URL(url).copy_with(query=None))
 
     def resolve_download_url(self, url: str) -> str:
-        """Turn a host-relative SAPI download path into an absolute URL."""
+        """Turn a host-relative SAPI download path into a validated absolute HTTPS URL."""
         return self._resolve_download_url(url)
 
+    def _is_allowed_download_host(self, hostname: str) -> bool:
+        h = hostname.strip().lower().rstrip(".")
+        if _is_disallowed_ip_or_local_host(h):
+            return False
+        base_host = (urlsplit(self.config.base_url).hostname or "").strip().lower().rstrip(".")
+        upload_host = (
+            (urlsplit(self.config.upload_base_url).hostname or "").strip().lower().rstrip(".")
+        )
+        if h in {base_host, upload_host} or h in self._extra_download_hosts:
+            return True
+        # Allow sibling subdomains under the registrable parent of base_url (e.g. *.o2online.es).
+        parts = base_host.split(".")
+        if len(parts) >= 3:
+            parent = ".".join(parts[1:])
+            if h == parent or h.endswith("." + parent):
+                return True
+        elif len(parts) == 2:
+            if h.endswith("." + base_host):
+                return True
+        return False
+
+    def _validate_download_url(self, url: str) -> str:
+        """Reject non-HTTPS, private/loopback/link-local IPs, and off-origin download URLs."""
+        cleaned = url.strip()
+        if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+            raise UsageError("invalid download URL")
+        parsed = urlsplit(cleaned)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise NetworkError(
+                f"refusing non-HTTPS download URL (scheme={parsed.scheme!r})",
+                detail={"url": self._safe_url(cleaned)},
+            )
+        if parsed.username is not None or parsed.password is not None:
+            raise NetworkError(
+                "refusing download URL with embedded credentials",
+                detail={"url": self._safe_url(cleaned)},
+            )
+        if not self._is_allowed_download_host(parsed.hostname):
+            raise NetworkError(
+                f"refusing download URL targeting disallowed host {parsed.hostname!r}",
+                detail={"host": parsed.hostname, "url": self._safe_url(cleaned)},
+            )
+        return cleaned
+
     def _resolve_download_url(self, url: str) -> str:
-        if url.startswith("/"):
-            return self.config.base_url.rstrip("/") + url
-        return url
+        if url.startswith("//"):
+            raise NetworkError(
+                "refusing protocol-relative download URL",
+                detail={"url": self._safe_url(url)},
+            )
+        resolved = self.config.base_url.rstrip("/") + url if url.startswith("/") else url
+        return self._validate_download_url(resolved)
+
+    def _send_download_request(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        stream: bool = False,
+        max_redirects: int = MAX_DOWNLOAD_REDIRECTS,
+    ) -> httpx.Response:
+        """Issue a GET download request following at most *max_redirects* validated HTTPS hops."""
+        current_url = self._validate_download_url(url)
+        base_host = (urlsplit(self.config.base_url).hostname or "").strip().lower().rstrip(".")
+        for hop in range(max_redirects + 1):
+            hop_host = (urlsplit(current_url).hostname or "").strip().lower().rstrip(".")
+            hop_headers = dict(headers) if headers else {}
+            if hop_host == base_host:
+                self._apply_session_cookies(self._client)
+                req = self._client.build_request("GET", current_url, headers=hop_headers or None)
+            else:
+                hop_headers = {k: v for k, v in hop_headers.items() if k.lower() != "cookie"}
+                req = self._client.build_request("GET", current_url, headers=hop_headers or None)
+                req.headers.pop("cookie", None)
+            response = self._client.send(req, stream=stream, follow_redirects=False)
+            if response.status_code in _REDIRECT_STATUSES:
+                loc = response.headers.get("location")
+                response.close()
+                if hop >= max_redirects:
+                    raise NetworkError(
+                        f"too many redirects during download (max {max_redirects})",
+                        detail={"max_redirects": max_redirects, "url": self._safe_url(current_url)},
+                    )
+                if not loc:
+                    raise NetworkError(
+                        "redirect response missing Location header",
+                        detail={"url": self._safe_url(current_url)},
+                    )
+                current_url = self._validate_download_url(urljoin(current_url, loc.strip()))
+                continue
+            return response
+        raise NetworkError("redirect handling exceeded limit")  # pragma: no cover
+
+    @contextlib.contextmanager
+    def _stream_download_response(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> Iterator[httpx.Response]:
+        response = self._send_download_request(url, headers=headers, stream=True)
+        try:
+            yield response
+        finally:
+            response.close()
 
     @classmethod
     def _check_download_status(cls, status: int, url: str) -> None:
@@ -683,16 +863,17 @@ class SapiClient:
 
     def get_bytes(self, url: str, *, headers: dict[str, str] | None = None) -> httpx.Response:
         """GET a URL, validate HTTP 2xx, and return the raw response."""
+        validated = self._resolve_download_url(url)
         self._limiter.acquire()
-        _log.debug("SAPI GET bytes %s", self._safe_url(url))
+        _log.debug("SAPI GET bytes %s", self._safe_url(validated))
         try:
-            response = self._client.get(url, headers=headers, follow_redirects=True)
+            response = self._send_download_request(validated, headers=headers, stream=False)
         except httpx.TransportError as exc:
             raise NetworkError(
-                f"transport error downloading content: {exc}",
-                detail={"url": self._safe_url(url)},
+                f"transport error downloading content: {redact(str(exc))}",
+                detail={"url": self._safe_url(validated)},
             ) from exc
-        self._check_download_status(response.status_code, url)
+        self._check_download_status(response.status_code, validated)
         return response
 
     def download_url(self, url: str) -> httpx.Response:
@@ -723,7 +904,7 @@ class SapiClient:
         _log.debug("SAPI stream cat %s", self._safe_url(resolved))
         written = 0
         try:
-            with self._client.stream("GET", resolved, follow_redirects=True) as response:
+            with self._stream_download_response(resolved) as response:
                 self._check_download_status(response.status_code, resolved)
                 for chunk in response.iter_bytes(chunk_size=chunk_size):
                     if chunk:
@@ -734,7 +915,7 @@ class SapiClient:
             out.flush()
         except httpx.HTTPError as exc:
             raise NetworkError(
-                f"transport error downloading {self._safe_url(resolved)}: {exc}",
+                f"transport error downloading {self._safe_url(resolved)}: {redact(str(exc))}",
                 detail={"url": self._safe_url(resolved)},
             ) from exc
         return written
@@ -754,9 +935,7 @@ class SapiClient:
         req_headers = {"Range": range_header} if range_header else None
         _log.debug("SAPI open_download_stream %s range=%s", self._safe_url(resolved), range_header)
         try:
-            with self._client.stream(
-                "GET", resolved, headers=req_headers, follow_redirects=True
-            ) as response:
+            with self._stream_download_response(resolved, headers=req_headers) as response:
                 if response.status_code == 416:
                     hdrs = {k.lower(): v for k, v in response.headers.items()}
                     yield 416, hdrs, iter(())
@@ -774,7 +953,7 @@ class SapiClient:
                 yield response.status_code, hdrs, _chunks()
         except httpx.HTTPError as exc:
             raise NetworkError(
-                f"transport error streaming {self._safe_url(resolved)}: {exc}",
+                f"transport error streaming {self._safe_url(resolved)}: {redact(str(exc))}",
                 detail={"url": self._safe_url(resolved)},
             ) from exc
 
@@ -793,7 +972,7 @@ class SapiClient:
         digest = hashlib.sha256()
         total = 0
         try:
-            with self._client.stream("GET", resolved, follow_redirects=True) as response:
+            with self._stream_download_response(resolved) as response:
                 self._check_download_status(response.status_code, resolved)
                 for chunk in response.iter_bytes(chunk_size=chunk_size):
                     if chunk:
@@ -808,7 +987,7 @@ class SapiClient:
                         digest.update(chunk)
         except httpx.HTTPError as exc:
             raise NetworkError(
-                f"transport error hashing {self._safe_url(resolved)}: {exc}",
+                f"transport error hashing {self._safe_url(resolved)}: {redact(str(exc))}",
                 detail={"url": self._safe_url(resolved)},
             ) from exc
         return digest.hexdigest(), total
@@ -840,6 +1019,8 @@ class SapiClient:
             "SAPI stream download %s -> %s (resume=%s)", self._safe_url(resolved), dest, resume
         )
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink():
+            raise UsageError(f"refusing to overwrite symlink download target: {dest}")
 
         if resume:
             return self._stream_resumable(
@@ -856,7 +1037,7 @@ class SapiClient:
         tmp_path: Path | None = None
         written = 0
         try:
-            with self._client.stream("GET", resolved, follow_redirects=True) as response:
+            with self._stream_download_response(resolved) as response:
                 self._check_download_status(response.status_code, resolved)
                 total = _parse_content_length(response.headers)
                 if on_progress is not None:
@@ -891,7 +1072,7 @@ class SapiClient:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink()
             raise NetworkError(
-                f"transport error downloading content: {exc}",
+                f"transport error downloading content: {redact(str(exc))}",
                 detail={"url": self._safe_url(resolved)},
             ) from exc
         except BaseException:
@@ -915,6 +1096,8 @@ class SapiClient:
     ) -> int:
         part_path = dest.with_name(f".{dest.name}.o2cloud.part")
         meta_path = _part_meta_path(dest)
+        if part_path.is_symlink() or meta_path.is_symlink() or dest.is_symlink():
+            raise UsageError(f"refusing to write resumable download through symlink: {part_path}")
         existing = part_path.stat().st_size if part_path.exists() else 0
         meta_verified = False
 
@@ -995,9 +1178,7 @@ class SapiClient:
 
         written = existing
         try:
-            with self._client.stream(
-                "GET", resolved, headers=req_headers or None, follow_redirects=True
-            ) as response:
+            with self._stream_download_response(resolved, headers=req_headers or None) as response:
                 resp_etag = response.headers.get("etag")
                 if response.status_code == 416 and existing > 0:
                     range_total = _parse_content_range_total(response.headers)
@@ -1058,7 +1239,7 @@ class SapiClient:
                     on_progress(written, expected_total)
                 _persist_meta(written)
                 received_this_req = 0
-                with part_path.open(mode) as fh:
+                with _open_part_nofollow(part_path, mode) as fh:
                     for chunk in response.iter_bytes(chunk_size=chunk_size):
                         if chunk:
                             if self._bw_limiter is not None:
@@ -1092,7 +1273,7 @@ class SapiClient:
                 with contextlib.suppress(OSError):
                     _persist_meta(part_path.stat().st_size)
             raise NetworkError(
-                f"transport error downloading content: {exc}",
+                f"transport error downloading content: {redact(str(exc))}",
                 detail={"url": self._safe_url(resolved)},
             ) from exc
 
