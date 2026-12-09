@@ -68,6 +68,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `ubuntu-24.04`, `pip-audit` CI job, and `actions/attest-build-provenance` in `publish.yml`.
   - Added dedicated 31-test security regression suite (`tests/test_security_audit.py`).
 
+### Fixed
+
+- **Frozen exit codes through the declared console entry point:** `o2cloud.cli:entrypoint`
+  called `app(standalone_mode=False)` and discarded the exit code Typer returns in that mode, so
+  every domain error (auth `2`, not found `3`, conflict `4`, command-level usage `1`, batch
+  aggregates…) exited `0` on a clean install; only parser errors exited `1`. `entrypoint()` now
+  propagates the returned code. Covered by `tests/test_entrypoint_exit_codes.py` (real
+  `sys.exit(entrypoint())` subprocesses) and by the black-box QA battery in `qa/`
+  (see [`docs/auditoria-qa.md`](docs/auditoria-qa.md), finding `F-004`).
+
 ### Added
 
 - **Product Audit Roadmap (`P0-01` – `P2-03`):**

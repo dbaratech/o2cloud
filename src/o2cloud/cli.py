@@ -159,8 +159,12 @@ def entrypoint(argv: list[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
     wants_json = "--json" in args
     cmd_name = _infer_command_name(args)
+    result: object = None
     try:
-        app(args=args, standalone_mode=False)
+        # With ``standalone_mode=False`` Typer/Click does not raise on ``typer.Exit``: it
+        # *returns* the exit code. Dropping it would turn every domain error (auth, not
+        # found, conflict, ...) into process exit status 0.
+        result = app(args=args, standalone_mode=False)
     except typer.Exit as exc:
         raise SystemExit(exc.exit_code) from None
     except typer.Abort:
@@ -182,6 +186,8 @@ def entrypoint(argv: list[str] | None = None) -> None:
             code = emit_error(cmd_name, err, json_mode=wants_json, out=stream)
             raise SystemExit(code) from None
         raise
+    if isinstance(result, int) and not isinstance(result, bool) and result != 0:
+        raise SystemExit(result)
 
 
 if __name__ == "__main__":  # pragma: no cover
