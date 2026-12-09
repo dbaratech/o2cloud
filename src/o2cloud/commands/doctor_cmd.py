@@ -190,7 +190,8 @@ def run_doctor(
             BatchItem.ok(
                 "credentials",
                 message=(
-                    f"JSESSIONID + validationKey present (cookie:{cookie_src}, token:{token_src})"
+                    f"JSESSIONID + validationKey present "
+                    f"(cookie_source={cookie_src}, token_source={token_src})"
                 ),
                 token_source=token_src,
                 cookie_source=cookie_src,

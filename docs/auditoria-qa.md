@@ -153,7 +153,7 @@ Todos reproducidos ejecutando el producto; cada uno tiene prueba automática mar
 | `F-017` | El directorio raíz de estado se crea `0755`; la documentación promete `0700` en todos. Los ficheros sí son `0600`. |
 | `F-018` | MCP responde con `id: null` a un `ping` sin `id` (es una notificación) y rechaza lotes pese a negociar `2025-03-26`. |
 | `F-005` | El campo `command` del sobre incluye el nombre del programa cuando falla la validación de perfil (`python -m o2cloud.cli config get`). |
-| `F-001` | `doctor` mostraba el mensaje cortado: `JSESSIONID + validationKey present (cookie:***REDACTED***` (efecto de `F-006`). Otro agente cambió el texto del mensaje durante la auditoría (cambio sin confirmar en el árbol de trabajo); la causa de fondo, `F-006`, sigue abierta. |
+| `F-001` | `doctor` mostraba el mensaje cortado: `JSESSIONID + validationKey present (cookie:***REDACTED***` (efecto de `F-006`). **Corregido** cambiando el texto del mensaje (`cookie_source=…`, `token_source=…`); la causa de fondo, `F-006`, sigue abierta. |
 | `F-012` | `login` sin Playwright repite dos veces la misma frase. |
 | `F-002` | El resumen por ciclo de `--watch` lee `uploads`/`downloads`, que no existen: siempre `up=0 down=0` (`sync_cmd.py:452-455`). *Por código.* |
 | `F-021` | El almacén de trabajos no tiene poda: cada sync real deja dos ficheros y `jobs list` los relee todos (≈1.440 trabajos/día con `--watch` a 60 s). *Por código.* |
@@ -165,6 +165,8 @@ Todos reproducidos ejecutando el producto; cada uno tiene prueba automática mar
 - «Bilingual CLI UX (`es`/`en`)»: el catálogo tiene 4 cadenas; todos los errores están en inglés.
 - `testing.md` y `roadmap.md` no reflejan que el smoke de paquete limpio no cubre ningún error
   de dominio (por eso `F-004` pasa el gate).
+- `F-003` (**corregido**): `tests/test_live_smoke.py` construía el almacén de secretos sin origen y
+  no habría encontrado una sesión guardada por la versión actual. Pendiente de ejecutar en vivo.
 
 ## 6. Lo que funciona y queda protegido por pruebas
 

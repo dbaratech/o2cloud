@@ -77,6 +77,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   propagates the returned code. Covered by `tests/test_entrypoint_exit_codes.py` (real
   `sys.exit(entrypoint())` subprocesses) and by the black-box QA battery in `qa/`
   (see [`docs/auditoria-qa.md`](docs/auditoria-qa.md), finding `F-004`).
+- `o2cloud doctor` no longer truncates its credentials message: the text
+  `(cookie:<source>, token:<source>)` looked like a `Cookie:` header to the secret redactor and was
+  cut to `(cookie:***REDACTED***`. It now reads `(cookie_source=…, token_source=…)`. The
+  over-eager redaction itself is still open (`F-006` in `docs/auditoria-qa.md`).
+- The opt-in live smoke test (`tests/test_live_smoke.py`) now builds its secret store with
+  `build_secret_store()`, so it finds sessions stored under the origin/account-scoped keyring
+  service instead of only the legacy `o2cloud:<profile>` entry.
 
 ### Added
 

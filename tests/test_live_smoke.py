@@ -13,7 +13,7 @@ import os
 import pytest
 
 from o2cloud.config import DEFAULT_PROFILE, load_config
-from o2cloud.secrets import SecretStore
+from o2cloud.secrets import build_secret_store
 from o2cloud.service import O2CloudService
 
 _LIVE_ENABLED = os.environ.get("O2CLOUD_LIVE") == "1"
@@ -24,7 +24,7 @@ _LIVE_ENABLED = os.environ.get("O2CLOUD_LIVE") == "1"
 def test_live_readonly_smoke() -> None:
     """Verify session auth, storage quota, and root listing against live SAPI."""
     config = load_config(DEFAULT_PROFILE)
-    secrets = SecretStore(DEFAULT_PROFILE)
+    secrets = build_secret_store(DEFAULT_PROFILE, config)
     svc = O2CloudService(config, secrets)
     try:
         account = svc.whoami()
