@@ -66,7 +66,7 @@ uv lock --check                # frozen lockfile consistency
 uv run ruff check .            # lint + Bandit ("S") security rules
 uv run ruff format --check .   # formatting
 uv run mypy src                # static typing (strict, 60 modules)
-uv run pytest -q               # tests (426 passed, 1 skipped live smoke)
+uv run pytest -q               # tests (429 passed, 1 skipped live smoke)
 ```
 
 In CI (`.github/workflows/ci.yml`), all GitHub Actions are pinned to 40-character commit SHAs,

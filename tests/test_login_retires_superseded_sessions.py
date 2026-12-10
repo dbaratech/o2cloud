@@ -113,3 +113,55 @@ def test_failed_verification_keeps_the_existing_session(
         )
     assert result.exit_code == 2, result.stdout
     assert mock_keyring == before
+
+
+def test_login_repairs_a_profile_whose_session_metadata_has_the_wrong_shape(
+    mock_keyring: dict[tuple[str, str], str],
+) -> None:
+    """Well-formed JSON with an invalid schema must not block a fresh login."""
+    path = session_file("default")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[]", encoding="utf-8")
+
+    result = runner.invoke(app, ["login", "--import-cookie", "-", "--json"], input=NEW_COOKIE)
+    assert result.exit_code == 0, result.stdout
+    assert json.loads(result.stdout)["ok"] is True
+    assert json.loads(path.read_text(encoding="utf-8"))["base_url"] == ORIGIN
+    assert build_secret_store("default", AppConfig()).token == NEW
+
+
+def test_a_non_scalar_userid_never_becomes_an_account_scope() -> None:
+    from o2cloud.api.models import Account
+
+    for bad in ({"id": "x", "secret": "s"}, ["a", "b"], True, None, "  "):
+        acct = Account.model_validate({"user": {"generic": {"userid": bad}}})
+        assert acct.account_id is None, bad
+    assert Account.model_validate({"user": {"generic": {"userid": 42}}}).account_id == "42"
+
+
+def test_web_session_import_retires_the_previous_session(
+    mock_keyring: dict[tuple[str, str], str],
+) -> None:
+    from o2cloud.service import O2CloudService
+    from o2cloud.web_api import LocalWebApp
+
+    SecretStore("default", origin=ORIGIN).store_token(OLD, cookie=OLD_COOKIE)
+    save_session(SessionMetadata(profile="default", base_url=ORIGIN))
+
+    def _make_svc() -> O2CloudService:
+        return O2CloudService(AppConfig(), build_secret_store("default", AppConfig()))
+
+    web = LocalWebApp(_make_svc, profile="default")
+    with respx.mock(assert_all_called=True) as router:
+        router.get(f"{ORIGIN}/sapi/profile").mock(return_value=_profile("acct-new"))
+        resp = web.handle(
+            "POST",
+            "/api/v1/session/import",
+            {"X-O2Cloud-Token": web.session_token},
+            json.dumps({"mode": "cookie", "value": NEW_COOKIE, "verify": True}).encode(),
+        )
+    assert resp.status == 200, resp.body
+    assert OLD not in _stored_values(mock_keyring)
+    assert {service for service, _ in mock_keyring} == {
+        SecretStore("default", origin=ORIGIN, account_id="acct-new").service
+    }

@@ -128,7 +128,8 @@ class Account(BaseModel):
         if isinstance(generic, dict):
             if not merged.get("userid") and not merged.get("account_id"):
                 uid = generic.get("userid")
-                if uid is not None and str(uid).strip():
+                # Only scalar ids: an object or list here must never become a credential scope.
+                if isinstance(uid, (str, int)) and not isinstance(uid, bool) and str(uid).strip():
                     merged["userid"] = str(uid).strip()
             if not merged.get("email"):
                 uemail = generic.get("useremail") or generic.get("email")

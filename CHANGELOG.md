@@ -98,7 +98,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A successful `login` now retires every other stored entry of the profile and origin
     (legacy, origin-only, or scoped to the previously verified account), so a superseded
     session cannot be picked up again if `session.json` is lost. A failed `--verify` still
-    leaves the existing session untouched.
+    leaves the existing session untouched. The local web console's session import follows
+    the same rule, and a `session.json` with the wrong shape no longer blocks `login`.
   - `doctor` reports a well-formed `config.toml` holding a rejected value as a failed
     `config` check instead of silently diagnosing the defaults.
 - **Accepted uploads no longer crash:** the live upload host answers

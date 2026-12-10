@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from ._fs_private import atomic_write_private_text
 from .config import DEFAULT_PROFILE, state_dir
@@ -65,7 +65,12 @@ def load_session(profile: str = DEFAULT_PROFILE) -> SessionMetadata | None:
         raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
-    return SessionMetadata.model_validate(raw)
+    try:
+        return SessionMetadata.model_validate(raw)
+    except ValidationError:
+        # Well-formed JSON with the wrong shape is as unreadable as broken JSON: report "no
+        # metadata" so a fresh ``login`` can repair the profile instead of crashing.
+        return None
 
 
 def save_session(meta: SessionMetadata) -> Path:

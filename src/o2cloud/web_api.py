@@ -45,7 +45,12 @@ from .index import build_metadata_index
 from .jobs import VALID_CONFLICT_CHOICES, ConflictChoice, JobItem, JobStore
 from .logging import get_logger, redact
 from .paths import normalize_remote, remote_basename, remote_join
-from .secrets import SecretStore, build_secret_store, normalize_profile
+from .secrets import (
+    SecretStore,
+    build_secret_store,
+    clear_all_profile_secrets,
+    normalize_profile,
+)
 from .service import ConflictPolicy, O2CloudService
 from .session import SessionMetadata, load_session, save_session, verify_session_scope
 from .web_ui import render_web_console_html
@@ -595,6 +600,7 @@ class LocalWebApp:
             finally:
                 cand_svc.close()
             acct_id = str(acct.account_id or acct.username or acct.email or "") or None
+            previous = load_session(self.profile)
             if not self._custom_secrets:
                 self.secrets_store = SecretStore(
                     self.profile, origin=self.config.base_url, account_id=acct_id
@@ -607,6 +613,14 @@ class LocalWebApp:
                     account_id=acct_id,
                 )
             )
+            if not self._custom_secrets:
+                # Same rule as CLI ``login``: one stored session per profile and origin.
+                clear_all_profile_secrets(
+                    self.profile,
+                    origin=self.config.base_url,
+                    account_id=previous.account_id if previous is not None else None,
+                    keep_service=self.secrets_store.service,
+                )
             return {
                 "state": "authenticated",
                 "verified": True,
