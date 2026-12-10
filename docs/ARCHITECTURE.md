@@ -192,7 +192,7 @@ wired end-to-end across CLI, SDK, MCP, Web, Daemon, and Desktop:
 
 ## 12. Testing strategy
 
-CI runs across pinned Linux (`ubuntu-24.04`), macOS ARM64 (`macos-14`), and Windows
+CI runs across pinned Linux (`ubuntu-24.04`), macOS ARM64 (`macos-26`), and Windows
 (`windows-2022`) matrices with `uv sync --frozen`, SHA-40 pinned Actions, Ruff Bandit `"S"`, a
 `security-audit` (`pip-audit`) job, and a clean wheel/sdist installed-package smoke job. SAPI traffic
 is mocked with `respx`; real POSIX PTYs, subprocess contracts, kernel sockets, OS file locks,

@@ -36,7 +36,7 @@ uv run pytest -q               # tests (including tests/test_security_audit.py)
 ```
 
 In addition, CI (`.github/workflows/ci.yml`) runs a dedicated `security-audit` job (`pip-audit` over
-`uv export --frozen`), a 3-OS test matrix (`ubuntu-24.04`, `macos-14`, `windows-2022`), and an
+`uv export --frozen`), a 3-OS test matrix (`ubuntu-24.04`, `macos-26`, `windows-2022`), and an
 isolated wheel/sdist `package-smoke` job. All workflow actions are pinned to 40-character commit
 SHAs.
 

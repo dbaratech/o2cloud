@@ -104,7 +104,7 @@ certification**:
    - Built via `uv build`, installed into a fresh isolated virtualenv outside the repo, and verified
      against `o2cloud --version`, `--help`, `doctor --offline --json`, `mcp --list-tools --json`,
      and parser exit-1 JSON envelopes (automated in `.github/workflows/ci.yml` `package-smoke` job
-     using `uv sync --frozen` and SHA-40 pinned Actions across `ubuntu-24.04`, `macos-14`,
+     using `uv sync --frozen` and SHA-40 pinned Actions across `ubuntu-24.04`, `macos-26`,
      `windows-2022`).
 3. **Native OS & hardware matrix (WSL counts as Linux):**
    - Locally verified on **macOS ARM64 (`darwin`, Python 3.11)**.

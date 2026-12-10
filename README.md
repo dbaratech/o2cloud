@@ -40,7 +40,7 @@ Known limits and certification boundaries:
   `rclone`).
 - **Verification scope:** Automated suite (`pytest` + `respx` + real POSIX PTY + subprocess +
   kernel sockets + installed-wheel smoke) is verified locally on **macOS ARM64** and configured on
-  GitHub Actions (`ubuntu-24.04`, `macos-14`, `windows-2022`). Native Windows 10 22H2 / Windows 11,
+  GitHub Actions (`ubuntu-24.04`, `macos-26`, `windows-2022`). Native Windows 10 22H2 / Windows 11,
   macOS Intel, live O2 SMS login, real OS keychains, and external GUI/WebDAV/screen-reader clients
   are tracked separately as pending external certification (WSL counts as Linux).
 
