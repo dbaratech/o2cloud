@@ -67,7 +67,7 @@ def test_doctor_offline_detects_missing_credentials_and_optional_browser(
 ) -> None:
     monkeypatch.setattr(browser, "is_available", lambda: False)
     res = runner.invoke(app, ["doctor", "--offline", "--json"])
-    assert res.exit_code == 8  # mixed ok/skipped + failed (batch contract)
+    assert res.exit_code == 2  # auth-only failure exits 2 (F-011 / agent-usage contract)
     payload = json.loads(res.stdout)
     assert payload["ok"] is False
     by_target = {item["target"]: item for item in payload["data"]}
@@ -81,7 +81,7 @@ def test_doctor_flags_token_only_missing_jsessionid(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(browser, "is_available", lambda: False)
     SecretStore("default").set("token", TOKEN)
     res = runner.invoke(app, ["doctor", "--offline", "--json"])
-    assert res.exit_code == 8
+    assert res.exit_code == 2
     payload = json.loads(res.stdout)
     by_target = {item["target"]: item for item in payload["data"]}
     assert by_target["credentials"]["status"] == "failed"
@@ -107,7 +107,7 @@ def test_doctor_flags_expired_meta_and_invalid_toml_and_401_session(
     respx.get(f"{SAPI}/profile").mock(return_value=httpx.Response(401, json={}))
 
     res = runner.invoke(app, ["doctor", "--json"])
-    assert res.exit_code == 8
+    assert res.exit_code == 2
     by_target = {item["target"]: item for item in json.loads(res.stdout)["data"]}
     assert by_target["session_meta"]["status"] == "failed"
     assert by_target["session_meta"]["code"] == "auth"

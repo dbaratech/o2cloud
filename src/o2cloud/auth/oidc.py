@@ -268,7 +268,7 @@ def login(
     if not browser.is_available():
         request = build_authorize_url(config)
         raise AuthError(
-            "browser login needs Playwright (optional extra). " + browser.INSTALL_HINT,
+            browser.INSTALL_HINT,
             detail={"authorize_url": request.url, "install": browser.INSTALL_HINT},
         )
     cookie_header = browser.browser_login(config, timeout_s=timeout_s, headless=headless)

@@ -346,6 +346,29 @@ def doctor(
     from ..secrets import build_secret_store
 
     items = run_doctor(state.profile, cfg, build_secret_store(state.profile, cfg), online=online)
+    failed = [it for it in items if it.status == "failed"]
+    # When every failing check is an auth problem (missing/expired/rejected session),
+    # exit with EXIT_AUTH (2) per docs/agent-usage.md instead of partial_failure (8) (F-011).
+    if failed and all(it.code == "auth" for it in failed):
+        import sys
+
+        from ..errors import EXIT_AUTH
+        from ..logging import redact
+        from ..output import _write_json, batch_envelope, sanitize_terminal_text
+
+        envelope, _ = batch_envelope("doctor", items)
+        envelope["error"]["code"] = "auth"
+        envelope["error"]["message"] = redact(failed[-1].message or "authentication required")
+        if state.json:
+            _write_json(envelope, sys.stdout)
+        else:
+            for it in items:
+                line = f"{it.status:>8}  {sanitize_terminal_text(it.target)}"
+                if it.message:
+                    line += f"  — {sanitize_terminal_text(redact(it.message))}"
+                sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        raise typer.Exit(EXIT_AUTH)
     emit_items(state, "doctor", items)
 
 

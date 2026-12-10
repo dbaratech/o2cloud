@@ -84,6 +84,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Auth findings from the QA audit (`F-032`, `F-009`, `F-011`, `F-012`):**
+  - `whoami`/`account` returned an empty identity: `GET /sapi/profile?action=get` nests it under
+    `data.user.generic` (and phones under `data.user.phones`). `Account` now unpacks that shape,
+    keeps flat payloads working and `to_public_dict()` allow-listed. With an `account_id`
+    available, `login --verify` finally activates account isolation (`SEC-03`) on real accounts.
+  - `SecretStore.get()` no longer falls back to the legacy unscoped `o2cloud:<profile>` keyring
+    entry for a non-default origin when `session.json` is absent, so a stored session is not
+    sent to another origin.
+  - `o2cloud doctor` exits `2` (`auth`) instead of `8` when every failed check is an
+    authentication failure.
+  - `login` without Playwright no longer repeats the install hint.
 - **Accepted uploads no longer crash:** the live upload host answers
   `"success": "Media uploaded successfully"` (text, not a JSON boolean). `UploadResult`
   declared `success` as a strict boolean, so every accepted upload ended in an uncaught

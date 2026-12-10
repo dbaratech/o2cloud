@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _Provisional = ConfigDict(extra="allow", populate_by_name=True)
 
@@ -109,6 +109,53 @@ class Account(BaseModel):
     lastname: str | None = None
     msisdn: str | None = None
     active: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _flatten_sapi_user(cls, value: object) -> object:
+        """Unpack live SAPI ``data.user.generic`` / ``data.user.phones`` shape (F-032).
+
+        Flat responses used by unit tests pass through unchanged. Nested fields
+        never override explicit top-level values.
+        """
+        if not isinstance(value, dict):
+            return value
+        user = value.get("user")
+        if not isinstance(user, dict):
+            return value
+        merged: dict[str, Any] = dict(value)
+        generic = user.get("generic")
+        if isinstance(generic, dict):
+            if not merged.get("userid") and not merged.get("account_id"):
+                uid = generic.get("userid")
+                if uid is not None and str(uid).strip():
+                    merged["userid"] = str(uid).strip()
+            if not merged.get("email"):
+                uemail = generic.get("useremail") or generic.get("email")
+                if isinstance(uemail, str) and uemail.strip():
+                    merged["email"] = uemail.strip()
+            if not merged.get("username"):
+                uname = generic.get("username") or generic.get("useremail")
+                if isinstance(uname, str) and uname.strip():
+                    merged["username"] = uname.strip()
+            for k in ("firstname", "lastname", "msisdn"):
+                if not merged.get(k) and isinstance(generic.get(k), str):
+                    merged[k] = generic[k]
+            if merged.get("active") is None and isinstance(generic.get("active"), bool):
+                merged["active"] = generic["active"]
+        if not merged.get("msisdn"):
+            phones = user.get("phones")
+            if isinstance(phones, list):
+                for entry in phones:
+                    if isinstance(entry, dict):
+                        for pkey in ("number", "phonenumber", "msisdn", "value"):
+                            pval = entry.get(pkey)
+                            if isinstance(pval, str) and pval.strip():
+                                merged["msisdn"] = pval.strip()
+                                break
+                        if merged.get("msisdn"):
+                            break
+        return merged
 
     def to_public_dict(self) -> dict[str, Any]:
         """Allow-listed public DTO excluding arbitrary ``extra="allow"`` SAPI fields."""

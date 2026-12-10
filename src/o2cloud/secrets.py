@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from .config import AppConfig
 
 _SERVICE_PREFIX = "o2cloud"
+_DEFAULT_LEGACY_ORIGIN = "https://cloud.o2online.es"
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -108,8 +109,8 @@ class SecretStore:
         val = keyring.get_password(self.service, key)
         if val is not None:
             return val
-        # Non-destructive read fallback from legacy/origin-only service ONLY when
-        # session metadata does not contradict the requested origin or account.
+        # Non-destructive read fallback from origin-only or legacy service ONLY when
+        # session metadata confirms (or does not contradict) the requested origin/account.
         if self.origin or self.account_id:
             from .session import load_session
 
@@ -133,6 +134,14 @@ class SecretStore:
                 )
                 if origin_val is not None:
                     return origin_val
+            # Legacy unscoped keyring entry (`o2cloud:<profile>`) has no embedded origin:
+            # only allow fallback if session metadata explicitly proves the same origin,
+            # or (when no session.json exists) strictly for the original default O2 origin (F-009).
+            if meta is not None and meta.base_url:
+                if self.origin and meta.base_url.rstrip("/").lower() != self.origin:
+                    return None
+            elif self.origin and self.origin != _DEFAULT_LEGACY_ORIGIN:
+                return None
             return keyring.get_password(service_name(self.profile), key)
         return None
 

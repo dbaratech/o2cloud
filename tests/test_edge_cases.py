@@ -273,7 +273,7 @@ def test_doctor_base_url_mismatch_and_missing_validation_key(
     save_session(SessionMetadata(profile="default", base_url="https://other.example.com"))
 
     res = runner.invoke(app, ["doctor", "--offline", "--json"])
-    assert res.exit_code == 8
+    assert res.exit_code == 2
     by_target = {item["target"]: item for item in json.loads(res.stdout)["data"]}
     assert by_target["credentials"]["status"] == "failed"
     assert "validationKey" in by_target["credentials"]["message"]

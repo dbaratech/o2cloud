@@ -1275,3 +1275,66 @@ def test_sec22_web_console_additional_security_headers() -> None:
     assert r.headers["Referrer-Policy"] == "no-referrer"
     assert r.headers["Cross-Origin-Resource-Policy"] == "same-origin"
     assert r.headers["Permissions-Policy"] == "camera=(), microphone=(), geolocation=()"
+
+
+# ---------------------------------------------------------------------------
+# Auth QA findings (F-032, F-009, F-011, F-012)
+# ---------------------------------------------------------------------------
+
+
+def test_auth_account_flattens_live_nested_user_generic_and_preserves_allowlist() -> None:
+    nested = {
+        "user": {
+            "generic": {
+                "userid": "acct-live-1",
+                "useremail": "ada@example.test",
+                "firstname": "Ada",
+                "lastname": "Lovelace",
+                "active": True,
+            },
+            "phones": [{"number": "+34600111222"}],
+            "roles": [{"name": "internal_admin_leak"}],
+        }
+    }
+    acct = Account.model_validate(nested)
+    assert acct.account_id == "acct-live-1"
+    assert acct.email == "ada@example.test"
+    assert acct.msisdn == "+34600111222"
+    assert acct.active is True
+    dto = acct.to_public_dict()
+    assert dto == {
+        "userid": "acct-live-1",
+        "username": "ada@example.test",
+        "email": "ada@example.test",
+        "firstname": "Ada",
+        "lastname": "Lovelace",
+        "msisdn": "+34600111222",
+        "active": True,
+    }
+    assert "user" not in dto
+    assert "roles" not in dto
+
+
+def test_auth_secret_store_blocks_legacy_fallback_without_session_json() -> None:
+    # Legacy unscoped entry exists with NO session.json on disk.
+    SecretStore("default").store_token(TOKEN, cookie=f"JSESSIONID=LEGACY; validationKey={TOKEN}")
+    other_cfg = AppConfig(base_url="https://other-origin.example.test")
+    other_store = build_secret_store("default", other_cfg)
+    assert other_store.token is None
+    assert other_store.cookie is None
+
+
+def test_auth_doctor_exits_2_on_auth_only_and_login_no_playwright_no_duplicate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from o2cloud.auth import browser, oidc
+
+    monkeypatch.setattr(browser, "is_available", lambda: False)
+    r_doc = runner.invoke(app, ["doctor", "--offline", "--json"])
+    assert r_doc.exit_code == 2
+    payload = json.loads(r_doc.stdout)
+    assert payload["error"]["code"] == "auth"
+
+    with pytest.raises(AuthError) as exc:
+        oidc.login(AppConfig(), SecretStore("default"), profile="default")
+    assert exc.value.message.lower().count("browser login needs playwright") == 1
