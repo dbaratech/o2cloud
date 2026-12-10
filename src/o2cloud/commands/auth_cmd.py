@@ -93,6 +93,7 @@ def login(
         )
     try:
         verified_account_id: str | None = None
+        previous = load_session(state.profile)
         if import_token is not None:
             if import_token != "-":  # noqa: S105 - stdin sentinel, not a credential
                 sys.stderr.write(
@@ -194,6 +195,16 @@ def login(
                     if verified_account_id:
                         meta.account_id = verified_account_id
                         save_session(meta)
+
+        # The new session is stored: retire every other entry of this profile and origin
+        # (legacy, origin-only, or scoped to the previously verified account). Otherwise a
+        # superseded session could be picked up again if ``session.json`` were lost.
+        clear_all_profile_secrets(
+            state.profile,
+            origin=state.config.base_url,
+            account_id=previous.account_id if previous is not None else None,
+            keep_service=secrets.service,
+        )
 
         payload: dict[str, object] = {
             "profile": meta.profile,

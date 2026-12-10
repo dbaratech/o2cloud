@@ -213,8 +213,13 @@ def clear_all_profile_secrets(
     *,
     origin: str | None = None,
     account_id: str | None = None,
+    keep_service: str | None = None,
 ) -> None:
-    """Remove both origin/account-scoped and legacy keyring secrets for *profile*."""
+    """Remove both origin/account-scoped and legacy keyring secrets for *profile*.
+
+    *keep_service* spares one keyring service: ``login`` uses it to retire every superseded
+    entry while keeping the session it has just stored.
+    """
     from .session import load_session
 
     norm = normalize_profile(profile)
@@ -236,7 +241,8 @@ def clear_all_profile_secrets(
         store = SecretStore(norm, origin=orig, account_id=acct)
         if store.service not in seen:
             seen.add(store.service)
-            store.clear()
+            if store.service != keep_service:
+                store.clear()
 
 
 __all__ = [

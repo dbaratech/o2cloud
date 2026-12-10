@@ -121,3 +121,22 @@ def test_doctor_flags_expired_meta_and_invalid_toml_and_401_session(
     bad_targets = {item["target"]: item for item in json.loads(res_bad.stdout)["data"]}
     assert bad_targets["config"]["status"] == "failed"
     assert bad_targets["config"]["code"] == "usage"
+
+
+def test_doctor_reports_an_invalid_setting_as_a_config_failure_not_as_auth() -> None:
+    """Well-formed TOML with a value the app rejects must not send callers to re-login.
+
+    Without credentials every other failure is ``auth``; if the configuration problem were
+    dropped, doctor would exit 2 and the documented reaction to 2 is ``o2cloud login``.
+    """
+    path = config_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('[profiles.default]\nrequest_rate_per_sec = "fast"\n', encoding="utf-8")
+
+    res = runner.invoke(app, ["doctor", "--offline", "--json"])
+    payload = json.loads(res.stdout)
+    by_target = {item["target"]: item for item in payload["data"]}
+    assert by_target["config"]["status"] == "failed"
+    assert by_target["config"]["code"] == "usage"
+    assert res.exit_code != 2, res.stdout
+    assert payload["error"]["code"] != "auth"

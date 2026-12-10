@@ -18,7 +18,7 @@ We aim to acknowledge reports promptly and to coordinate a fix and disclosure ti
 
 - **Scoped credential storage:** credentials are stored only in the OS keyring (scoped per profile,
   origin, and account — with no silent cross-origin legacy fallback, even when `session.json` is
-  absent) or supplied through `O2CLOUD_*`
+  absent; a successful `login` retires the profile's superseded entries) or supplied through `O2CLOUD_*`
   environment variables (`O2CLOUD_COOKIE`, `O2CLOUD_TOKEN`, `O2CLOUD_WEBDAV_PASSWORD`, etc.). They
   are **never** written to files, logs, or this repository.
 - **Private persistence:** config files (`config.toml`), `session.json`, SQLite `index.db`

@@ -339,13 +339,26 @@ def doctor(
 ) -> None:
     """Check local config, credentials, browser extra, and SAPI session health."""
     state = resolve_state(ctx, json=json, verbose=verbose, quiet=quiet, profile=profile)
+    config_error: Exception | None = None
     try:
         cfg = state.config
-    except (O2CloudError, tomllib.TOMLDecodeError, OSError):
+    except (O2CloudError, tomllib.TOMLDecodeError, OSError) as exc:
         cfg = AppConfig()
+        config_error = exc
     from ..secrets import build_secret_store
 
     items = run_doctor(state.profile, cfg, build_secret_store(state.profile, cfg), online=online)
+    if config_error is not None:
+        # The file can be well-formed TOML and still hold a value the app rejects (e.g. a
+        # non-numeric rate). The checks above then ran on defaults: say so in ``config``.
+        reason = getattr(config_error, "message", None) or str(config_error)
+        for index, item in enumerate(items):
+            if item.target == "config" and item.status != "failed":
+                items[index] = BatchItem.failed(
+                    "config",
+                    UsageError(f"invalid configuration: {reason}"),
+                    config_file=str(config_file()),
+                )
     failed = [it for it in items if it.status == "failed"]
     # When every failing check is an auth problem (missing/expired/rejected session),
     # exit with EXIT_AUTH (2) per docs/agent-usage.md instead of partial_failure (8) (F-011).

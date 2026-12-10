@@ -95,6 +95,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `o2cloud doctor` exits `2` (`auth`) instead of `8` when every failed check is an
     authentication failure.
   - `login` without Playwright no longer repeats the install hint.
+  - A successful `login` now retires every other stored entry of the profile and origin
+    (legacy, origin-only, or scoped to the previously verified account), so a superseded
+    session cannot be picked up again if `session.json` is lost. A failed `--verify` still
+    leaves the existing session untouched.
+  - `doctor` reports a well-formed `config.toml` holding a rejected value as a failed
+    `config` check instead of silently diagnosing the defaults.
 - **Accepted uploads no longer crash:** the live upload host answers
   `"success": "Media uploaded successfully"` (text, not a JSON boolean). `UploadResult`
   declared `success` as a strict boolean, so every accepted upload ended in an uncaught
