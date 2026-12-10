@@ -112,9 +112,16 @@ jobs:
           import json, subprocess, sys
           bin_path = sys.argv[1]
           doc = subprocess.run([bin_path, "doctor", "--offline", "--json"], capture_output=True, text=True, encoding="utf-8", check=False)
-          assert doc.returncode in (0, 1), doc.stderr
           payload = json.loads(doc.stdout)
           assert payload["command"] == "doctor"
+          # A fresh machine has no credentials, so doctor reports it: the exit status must
+          # agree with the envelope (0 only when ok) and be one of the documented codes.
+          assert doc.returncode in (0, 2, 8), f"unexpected doctor exit {doc.returncode}: {doc.stderr}"
+          assert (doc.returncode == 0) is payload["ok"], (doc.returncode, payload["ok"])
+          # Domain errors keep their frozen exit code through the installed console script.
+          missing = subprocess.run([bin_path, "jobs", "show", "no-such-job", "--json"], capture_output=True, text=True, encoding="utf-8", check=False)
+          assert missing.returncode == 3, f"expected exit 3 (not_found), got {missing.returncode}"
+          assert json.loads(missing.stdout)["error"]["code"] == "not_found"
           mcp = subprocess.run([bin_path, "mcp", "--list-tools", "--json"], capture_output=True, text=True, encoding="utf-8", check=True)
           tools = json.loads(mcp.stdout)["data"]["tools"]
           assert any(t["name"] == "o2cloud_account" for t in tools)

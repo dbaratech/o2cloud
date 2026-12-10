@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 
 from o2cloud.auth import browser
 from o2cloud.cli import app
+from o2cloud.commands import doctor_cmd
 from o2cloud.config import config_file, set_value
 from o2cloud.secrets import SecretStore
 from o2cloud.session import SessionMetadata, save_session
@@ -25,7 +26,11 @@ runner = CliRunner()
 
 @respx.mock
 def test_doctor_healthy_online_never_leaks_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A healthy machine for the browser check, whatever runs the test: Playwright importable,
+    # Chromium downloaded and (on Linux) a display. CI runners have none of the last two.
     monkeypatch.setattr(browser, "is_available", lambda: True)
+    monkeypatch.setattr(doctor_cmd, "_chromium_binary_exists", lambda: True)
+    monkeypatch.setenv("DISPLAY", ":0")
     store = SecretStore("default")
     store.store_token(TOKEN, cookie=f"JSESSIONID={SECRET_JSESSION}; validationKey={TOKEN}")
     save_session(SessionMetadata(profile="default", base_url="https://cloud.o2online.es"))
